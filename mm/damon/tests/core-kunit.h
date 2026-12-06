@@ -13,6 +13,7 @@
 #define _DAMON_CORE_TEST_H
 
 #include <kunit/test.h>
+#include <linux/sizes.h>
 
 static void damon_test_regions(struct kunit *test)
 {
@@ -1337,6 +1338,128 @@ static void damon_test_is_last_region(struct kunit *test)
 }
 
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static int damon_test_outcome_stub_score(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	return r->nr_accesses;
+}
+
+static void damon_test_outcome_quota_min_score_floor(struct kunit *test)
+{
+	const unsigned long esz = SZ_4M;
+	const unsigned long hot_sz = 48 * SZ_1M;
+	const unsigned long hole_end = hot_sz + SZ_512M;
+	struct damon_region *r_hot, *r_hole, *r_warm;
+	struct damon_target *t;
+	struct damon_ctx *c;
+	struct damos s = {
+		.action = DAMOS_MIGRATE_HOT,
+		.outcome_owner = true,
+		.pattern = {
+			.min_sz_region = 0,
+			.max_sz_region = ULONG_MAX,
+			.min_nr_accesses = 0,
+			.max_nr_accesses = UINT_MAX,
+			.min_age_region = 0,
+			.max_age_region = UINT_MAX,
+		},
+		.quota = {
+			.sz = esz,
+			.esz = esz,
+			.reset_interval = 10000,
+			.charged_from = jiffies,
+			.total_charged_sz = 1,
+		},
+	};
+	bool yield_weighted = IS_ENABLED(CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM) ||
+		IS_ENABLED(CONFIG_DAMON_OUTCOME_M0_LASTZERO);
+
+	INIT_LIST_HEAD(&s.core_filters);
+	INIT_LIST_HEAD(&s.quota.goals);
+	c = damon_new_ctx();
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->regions_score_histogram = kunit_kcalloc(test, DAMOS_MAX_SCORE + 1,
+			sizeof(*c->regions_score_histogram), GFP_KERNEL);
+	KUNIT_EXPECT_NOT_NULL(test, c->regions_score_histogram);
+	if (!c->regions_score_histogram)
+		goto out_destroy_ctx;
+	c->ops.get_scheme_score = damon_test_outcome_stub_score;
+	c->passed_sample_intervals = 10;
+
+	t = damon_new_target();
+	KUNIT_EXPECT_NOT_NULL(test, t);
+	if (!t)
+		goto out_destroy_ctx;
+	damon_add_target(c, t);
+	r_hot = damon_new_region(0, hot_sz);
+	KUNIT_EXPECT_NOT_NULL(test, r_hot);
+	if (!r_hot)
+		goto out_destroy_ctx;
+	r_hot->nr_accesses = 80;
+	r_hot->outcome_nr_obs = 2;
+	r_hot->outcome_pass_bp = 0;
+	damon_add_region(r_hot, t);
+	r_hole = damon_new_region(hot_sz, hole_end);
+	KUNIT_EXPECT_NOT_NULL(test, r_hole);
+	if (!r_hole)
+		goto out_destroy_ctx;
+	r_hole->nr_accesses = 0;
+	r_hole->outcome_nr_obs = 0;
+	r_hole->outcome_pass_bp = 10000;
+	damon_add_region(r_hole, t);
+
+	/* 原始高分容量足够，降权后仍排除零分空洞。 */
+	damos_adjust_quota(c, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score, yield_weighted ? 1u : 80u);
+	if (IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF)) {
+		r_hot->outcome_backoff_until = c->passed_sample_intervals + 100;
+		KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r_hot, &s));
+		KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r_hot, &s), 0ul);
+		damos_adjust_quota(c, &s);
+		KUNIT_EXPECT_EQ(test, s.quota.min_score, 1u);
+	}
+
+	/* 中温区域的有效容量足够时，保留直方图算出的阈值。 */
+	r_warm = damon_new_region(hole_end, hole_end + SZ_8M);
+	KUNIT_EXPECT_NOT_NULL(test, r_warm);
+	if (!r_warm)
+		goto out_destroy_ctx;
+	r_warm->nr_accesses = 20;
+	r_warm->outcome_nr_obs = 1;
+	r_warm->outcome_pass_bp = 10000;
+	damon_add_region(r_warm, t);
+	damos_adjust_quota(c, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score,
+			yield_weighted || IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF) ?
+			20u : 80u);
+
+	/* 原始非零分容量不足时，允许零分区域填补配额。 */
+	damon_destroy_region(r_warm, t);
+	r_hot->outcome_backoff_until = 0;
+	r_hot->ar.end = SZ_2M;
+	damos_adjust_quota(c, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score, 0u);
+
+	/* 非 owner scheme 仍使用原始容量。 */
+	r_hot->ar.end = hot_sz;
+	s.outcome_owner = false;
+	damos_adjust_quota(c, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score, 80u);
+
+	/* 零有效配额和全零分同时出现时保留零分阈值。 */
+	damon_destroy_region(r_hot, t);
+	s.outcome_owner = true;
+	s.quota.sz = 1;
+	s.quota.esz = 0;
+	damos_adjust_quota(c, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score, 0u);
+
+out_destroy_ctx:
+	/* 直方图的生命周期由 KUnit 管理。 */
+	c->regions_score_histogram = NULL;
+	damon_destroy_ctx(c);
+}
+
 static void damon_test_outcome_split_merge(struct kunit *test)
 {
 	struct damon_target *t;
@@ -1534,6 +1657,7 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_apply_min_nr_regions),
 	KUNIT_CASE(damon_test_is_last_region),
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	KUNIT_CASE(damon_test_outcome_quota_min_score_floor),
 	KUNIT_CASE(damon_test_outcome_split_merge),
 #ifdef CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM
 	KUNIT_CASE(damon_test_outcome_yield_histogram),
