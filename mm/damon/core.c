@@ -86,6 +86,14 @@ int damon_register_ops(struct damon_operations *ops)
 	return err;
 }
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static bool damos_outcome_eligible_action(enum damon_ops_id ops_id,
+		enum damos_action action);
+static void damos_outcome_assign_slot(struct damon_ctx *ctx, struct damos *s,
+		enum damon_ops_id ops_id);
+static void damon_reset_outcome_slot(struct damon_ctx *ctx, u8 slot);
+#endif
+
 /**
  * damon_select_ops() - Select a monitoring operations to use with the context.
  * @ctx:	monitoring context to use the operations.
@@ -109,6 +117,27 @@ int damon_select_ops(struct damon_ctx *ctx, enum damon_ops_id id)
 	else
 		ctx->ops = damon_registered_ops[id];
 	mutex_unlock(&damon_ops_lock);
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	if (!err) {
+		struct damos *s;
+
+		damon_for_each_scheme(s, ctx) {
+			if (s->outcome_slot == DAMOS_OUTCOME_SLOT_NONE &&
+					!s->quota.outcome_disable &&
+					damos_outcome_eligible_action(
+						ctx->ops.id, s->action)) {
+				damos_outcome_assign_slot(ctx, s, ctx->ops.id);
+			} else if (s->outcome_slot < DAMOS_OUTCOME_MAX_SLOTS &&
+					!damos_outcome_eligible_action(
+						ctx->ops.id, s->action)) {
+				u8 old_slot = s->outcome_slot;
+
+				s->outcome_slot = DAMOS_OUTCOME_SLOT_NONE;
+				damon_reset_outcome_slot(ctx, old_slot);
+			}
+		}
+	}
+#endif
 	return err;
 }
 
@@ -350,19 +379,38 @@ static void damon_reset_outcome_slot(struct damon_ctx *ctx, u8 slot)
 	}
 }
 
-static bool damos_outcome_eligible_action(enum damos_action action)
+static bool damos_outcome_eligible_action(enum damon_ops_id ops_id,
+		enum damos_action action)
 {
-	return action == DAMOS_MIGRATE_HOT || action == DAMOS_MIGRATE_COLD;
+	switch (action) {
+	case DAMOS_MIGRATE_HOT:
+	case DAMOS_MIGRATE_COLD:
+		return true;
+	case DAMOS_PAGEOUT:
+	case DAMOS_LRU_PRIO:
+	case DAMOS_LRU_DEPRIO:
+		return ops_id == DAMON_OPS_PADDR;
+	default:
+		return false;
+	}
 }
 
-static void damos_outcome_assign_slot(struct damon_ctx *ctx, struct damos *s)
+static bool damos_outcome_is_cold_action(enum damos_action action)
+{
+	return action == DAMOS_MIGRATE_COLD ||
+		action == DAMOS_PAGEOUT ||
+		action == DAMOS_LRU_DEPRIO;
+}
+
+static void damos_outcome_assign_slot(struct damon_ctx *ctx, struct damos *s,
+		enum damon_ops_id ops_id)
 {
 	struct damos *siter;
 	unsigned long used = 0;
 	u8 slot;
 
 	if (s->quota.outcome_disable ||
-			!damos_outcome_eligible_action(s->action)) {
+			!damos_outcome_eligible_action(ops_id, s->action)) {
 		s->outcome_slot = DAMOS_OUTCOME_SLOT_NONE;
 		return;
 	}
@@ -827,7 +875,7 @@ static void damos_set_next_apply_sis(struct damos *s, struct damon_ctx *ctx)
 void damon_add_scheme(struct damon_ctx *ctx, struct damos *s)
 {
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	damos_outcome_assign_slot(ctx, s);
+	damos_outcome_assign_slot(ctx, s, ctx->ops.id);
 #endif
 	list_add_tail(&s->list, &ctx->schemes);
 	damos_set_next_apply_sis(s, ctx);
@@ -1566,6 +1614,69 @@ static int damos_commit(struct damos *dst, struct damos *src)
 	return 0;
 }
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static bool damos_migrate_dests_equal(const struct damos_migrate_dests *a,
+		const struct damos_migrate_dests *b)
+{
+	int i;
+
+	if (a->nr_dests != b->nr_dests)
+		return false;
+	for (i = 0; i < a->nr_dests; i++) {
+		if (a->node_id_arr[i] != b->node_id_arr[i] ||
+				a->weight_arr[i] != b->weight_arr[i])
+			return false;
+	}
+	return true;
+}
+
+static bool damos_filter_equal(const struct damos_filter *a,
+		const struct damos_filter *b)
+{
+	if (a->type != b->type || a->matching != b->matching ||
+			a->allow != b->allow)
+		return false;
+	switch (a->type) {
+	case DAMOS_FILTER_TYPE_ANON:
+	case DAMOS_FILTER_TYPE_ACTIVE:
+	case DAMOS_FILTER_TYPE_YOUNG:
+	case DAMOS_FILTER_TYPE_UNMAPPED:
+		return true;
+	case DAMOS_FILTER_TYPE_MEMCG:
+		return a->memcg_id == b->memcg_id;
+	case DAMOS_FILTER_TYPE_ADDR:
+		return a->addr_range.start == b->addr_range.start &&
+			a->addr_range.end == b->addr_range.end;
+	case DAMOS_FILTER_TYPE_TARGET:
+		return a->target_idx == b->target_idx;
+	case DAMOS_FILTER_TYPE_HUGEPAGE_SIZE:
+		return a->sz_range.min == b->sz_range.min &&
+			a->sz_range.max == b->sz_range.max;
+	default:
+		return false;
+	}
+}
+
+static bool damos_ops_filters_equal(struct damos *a, struct damos *b)
+{
+	struct list_head *la = a->ops_filters.next;
+	struct list_head *lb = b->ops_filters.next;
+
+	while (la != &a->ops_filters && lb != &b->ops_filters) {
+		struct damos_filter *fa =
+			list_entry(la, struct damos_filter, list);
+		struct damos_filter *fb =
+			list_entry(lb, struct damos_filter, list);
+
+		if (!damos_filter_equal(fa, fb))
+			return false;
+		la = la->next;
+		lb = lb->next;
+	}
+	return la == &a->ops_filters && lb == &b->ops_filters;
+}
+#endif
+
 static int damon_commit_schemes(struct damon_ctx *dst, struct damon_ctx *src)
 {
 	struct damos *dst_scheme, *next, *src_scheme, *new_scheme;
@@ -1578,6 +1689,14 @@ static int damon_commit_schemes(struct damon_ctx *dst, struct damon_ctx *src)
 			u8 old_slot = dst_scheme->outcome_slot;
 			enum damos_action old_action = dst_scheme->action;
 			int old_nid = dst_scheme->target_nid;
+			bool policy_changed = old_action != src_scheme->action ||
+				old_nid != src_scheme->target_nid ||
+				dst->ops.id != src->ops.id ||
+				!damos_migrate_dests_equal(
+					&dst_scheme->migrate_dests,
+					&src_scheme->migrate_dests) ||
+				!damos_ops_filters_equal(
+					dst_scheme, src_scheme);
 #endif
 			err = damos_commit(dst_scheme, src_scheme);
 			if (err)
@@ -1585,16 +1704,15 @@ static int damon_commit_schemes(struct damon_ctx *dst, struct damon_ctx *src)
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
 			if (dst_scheme->quota.outcome_disable ||
 					!damos_outcome_eligible_action(
+						src->ops.id,
 						dst_scheme->action)) {
 				if (old_slot < DAMOS_OUTCOME_MAX_SLOTS) {
 					dst_scheme->outcome_slot =
 						DAMOS_OUTCOME_SLOT_NONE;
 					damon_reset_outcome_slot(dst, old_slot);
 				}
-			} else if (old_slot == DAMOS_OUTCOME_SLOT_NONE) {
-				damos_outcome_assign_slot(dst, dst_scheme);
-			} else if (old_action != dst_scheme->action ||
-					old_nid != dst_scheme->target_nid) {
+			} else if (old_slot < DAMOS_OUTCOME_MAX_SLOTS &&
+					policy_changed) {
 				damon_reset_outcome_slot(dst, old_slot);
 			}
 #endif
@@ -1626,6 +1744,31 @@ static int damon_commit_schemes(struct damon_ctx *dst, struct damon_ctx *src)
 		}
 		damon_add_scheme(dst, new_scheme);
 	}
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* [Commit Slot Pass 2] 先释放再分配，确保满槽替换时的空闲槽位立即可复用 */
+	damon_for_each_scheme(dst_scheme, dst) {
+		bool eligible = !dst_scheme->quota.outcome_disable &&
+			damos_outcome_eligible_action(src->ops.id,
+					dst_scheme->action);
+
+		if (!eligible &&
+				dst_scheme->outcome_slot < DAMOS_OUTCOME_MAX_SLOTS) {
+			u8 released = dst_scheme->outcome_slot;
+
+			dst_scheme->outcome_slot = DAMOS_OUTCOME_SLOT_NONE;
+			damon_reset_outcome_slot(dst, released);
+		}
+	}
+	damon_for_each_scheme(dst_scheme, dst) {
+		bool eligible = !dst_scheme->quota.outcome_disable &&
+			damos_outcome_eligible_action(src->ops.id,
+					dst_scheme->action);
+
+		if (eligible &&
+				dst_scheme->outcome_slot == DAMOS_OUTCOME_SLOT_NONE)
+			damos_outcome_assign_slot(dst, dst_scheme, src->ops.id);
+	}
+#endif
 	return 0;
 }
 
@@ -2695,12 +2838,12 @@ module_param(outcome_age_reset_mode, uint, 0600);
 static unsigned int outcome_alloc_max_exp __read_mostly = 2;
 module_param(outcome_alloc_max_exp, uint, 0600);
 
-/* 仅迁移类 action 且未通过 sysfs 禁用的槽位属主读写结果反馈状态 */
-static bool damos_outcome_owned(struct damos *s)
+/* 仅合格 action 且未通过 sysfs 禁用的槽位属主读写结果反馈状态 */
+static bool damos_outcome_owned(struct damon_ctx *c, struct damos *s)
 {
 	return !s->quota.outcome_disable &&
 		s->outcome_slot < DAMOS_OUTCOME_MAX_SLOTS &&
-		damos_outcome_eligible_action(s->action);
+		damos_outcome_eligible_action(c->ops.id, s->action);
 }
 
 static unsigned long damos_outcome_apply_sis(struct damon_ctx *c,
@@ -2720,21 +2863,23 @@ static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
 		unsigned long sz_passed, unsigned long sz_applied)
 {
 	struct damos_outcome_state *st;
+	unsigned long eff_passed;
 	unsigned int p, a, exp, cap_exp;
 	unsigned int fail_class = DAMOS_OUTCOME_FAIL_NONE;
 	unsigned int low_bp = READ_ONCE(outcome_low_bp);
 	unsigned int streak_thresh = READ_ONCE(outcome_streak_thresh);
 	unsigned int max_exp = READ_ONCE(outcome_max_exp);
 
-	if (!damos_outcome_owned(s) || !sz_tried)
+	if (!damos_outcome_owned(c, s) || !sz_tried)
 		return;
 	st = &r->outcome[s->outcome_slot];
-	if (s->action == DAMOS_MIGRATE_COLD)
+	if (damos_outcome_is_cold_action(s->action))
 		st->flags |= DAMOS_OUTCOME_F_COLD;
 	else
 		st->flags &= ~DAMOS_OUTCOME_F_COLD;
 
-	p = mult_frac(min(sz_passed, sz_tried), 10000UL, sz_tried);
+	eff_passed = max(sz_passed, sz_applied);
+	p = mult_frac(min(eff_passed, sz_tried), 10000UL, sz_tried);
 	a = mult_frac(min(sz_applied, sz_tried), 10000UL, sz_tried);
 
 	st->pass_bp = st->nr_obs ? (st->pass_bp + p) / 2 : p;
@@ -2786,7 +2931,7 @@ static bool damos_outcome_backed_off(struct damon_ctx *c,
 		struct damon_region *r, struct damos *s)
 {
 	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF) ||
-			!damos_outcome_owned(s))
+			!damos_outcome_owned(c, s))
 		return false;
 	return time_before(c->passed_sample_intervals,
 			r->outcome[s->outcome_slot].backoff_until);
@@ -2800,7 +2945,7 @@ static unsigned long damos_outcome_hist_sz(struct damon_ctx *c,
 	unsigned long sz = damon_sz_region(r);
 	unsigned int bp;
 
-	if (!damos_outcome_owned(s))
+	if (!damos_outcome_owned(c, s))
 		return sz;
 	st = &r->outcome[s->outcome_slot];
 	if (READ_ONCE(outcome_hist_skip_backoff) &&
@@ -3517,13 +3662,13 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 	}
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
 	/* 原始非零分容量足够时，结果降权不应放行零分区域。 */
-	if (damos_outcome_owned(s) && !score && raw_nonzero_sz &&
+	if (damos_outcome_owned(c, s) && !score && raw_nonzero_sz &&
 			raw_nonzero_sz >= quota->esz)
 		score = 1;
 #endif
 	quota->min_score = score;
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	if (damos_outcome_owned(s) && trace_damos_outcome_quota_enabled()) {
+	if (damos_outcome_owned(c, s) && trace_damos_outcome_quota_enabled()) {
 		unsigned long raw_total_sz = 0, eff_total_sz = 0, raw_cum;
 		unsigned int raw_max_score = 0, raw_min_score;
 		unsigned int nr_backed_off = 0;
