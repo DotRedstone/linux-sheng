@@ -27,6 +27,7 @@
 #define DAMOS_OUTCOME_F_COLD	BIT(0)
 #define DAMOS_OUTCOME_F_MIXED	BIT(1)
 #define DAMOS_OUTCOME_F_SPLIT_HOLD BIT(2)
+#define DAMOS_OUTCOME_F_TAIL_DEFER BIT(3)
 
 enum damos_outcome_fail_class {
 	DAMOS_OUTCOME_FAIL_NONE = 0,
@@ -614,9 +615,11 @@ struct damos {
 	bool core_filters_default_reject;
 	bool ops_filters_default_reject;
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	/* 该 scheme 分配的结果反馈槽位与最近一次迁移失败类型 */
+	/* 该 scheme 分配的结果反馈槽位、失败类型与同轮配额切分步进状态 */
 	u8 outcome_slot;
 	u8 last_outcome_fail_class;
+	struct damon_region *outcome_qsplit_tail;
+	unsigned int outcome_qsplit_run;
 #endif
 	/* Additional set of &struct damos_filter for &action. */
 	struct list_head core_filters;

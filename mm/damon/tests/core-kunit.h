@@ -2691,6 +2691,381 @@ static void damon_test_outcome_spatial_refinement(struct kunit *test)
 	outcome_streak_thresh = saved_thresh;
 	damon_destroy_ctx(c);
 }
+
+/* 固定参数并自动清理，避免断言失败影响后续测试。 */
+struct damon_test_qsplit {
+	struct damon_ctx *c;
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damos *s;
+	unsigned int stride, low_bp, floor_bp, streak_thresh, max_exp;
+	unsigned int spatial_mode;
+};
+
+static void damon_test_qsplit_cleanup(void *data)
+{
+	struct damon_test_qsplit *f = data;
+
+	outcome_qsplit_stride_slices = f->stride;
+	outcome_low_bp = f->low_bp;
+	outcome_floor_bp = f->floor_bp;
+	outcome_streak_thresh = f->streak_thresh;
+	outcome_max_exp = f->max_exp;
+	outcome_spatial_mode = f->spatial_mode;
+	damon_destroy_ctx(f->c);
+}
+
+static unsigned long damon_test_qsplit_apply(struct damon_ctx *c,
+		struct damon_target *t, struct damon_region *r,
+		struct damos *s, unsigned long *passed)
+{
+	*passed = 0;
+	return 0;
+}
+
+static void damon_test_qsplit_init(struct kunit *test,
+		struct damon_test_qsplit *f, enum damos_action action)
+{
+	struct damos_access_pattern pat = {
+		.max_sz_region = ULONG_MAX,
+		.max_nr_accesses = UINT_MAX,
+		.max_age_region = UINT_MAX,
+	};
+	struct damos_quota q = { .fail_charge_denom = 1 };
+	struct damos_watermarks w = {};
+
+	f->stride = outcome_qsplit_stride_slices;
+	f->low_bp = outcome_low_bp;
+	f->floor_bp = outcome_floor_bp;
+	f->streak_thresh = outcome_streak_thresh;
+	f->max_exp = outcome_max_exp;
+	f->spatial_mode = outcome_spatial_mode;
+	f->c = damon_new_ctx();
+	KUNIT_ASSERT_NOT_NULL(test, f->c);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			damon_test_qsplit_cleanup, f), 0);
+	outcome_qsplit_stride_slices = 4;
+	outcome_low_bp = 100;
+	outcome_floor_bp = 100;
+	outcome_streak_thresh = 2;
+	outcome_max_exp = 5;
+	f->c->attrs.sample_interval = 5000;
+	f->c->passed_sample_intervals = 1000;
+	f->c->ops.apply_scheme = damon_test_qsplit_apply;
+	f->c->ops.id = DAMON_OPS_PADDR;
+	f->t = damon_new_target();
+	KUNIT_ASSERT_NOT_NULL(test, f->t);
+	damon_add_target(f->c, f->t);
+	f->r = damon_new_region(0, SZ_8M);
+	KUNIT_ASSERT_NOT_NULL(test, f->r);
+	damon_add_region(f->r, f->t);
+	f->s = damon_new_scheme(&pat, action, 100000,
+			&q, &w, 0);
+	KUNIT_ASSERT_NOT_NULL(test, f->s);
+	damon_add_scheme(f->c, f->s);
+	KUNIT_ASSERT_EQ(test, f->s->outcome_slot, (u8)0);
+	f->s->quota.esz = SZ_1M;
+}
+
+static void damon_test_outcome_qsplit_stride(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damon_region *r, *tail;
+	int i;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	r = f->r;
+	for (i = 1; i <= 4; i++) {
+		damos_apply_scheme(f->c, f->t, r, f->s);
+		KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), (unsigned int)i + 1);
+		tail = damon_next_region(r);
+		KUNIT_EXPECT_EQ(test, tail->ar.start, (unsigned long)i * SZ_1M);
+		KUNIT_EXPECT_EQ(test, tail->ar.end, (unsigned long)SZ_8M);
+		KUNIT_EXPECT_EQ(test, tail->outcome[0].pass_bp,
+				r->outcome[0].pass_bp);
+		KUNIT_EXPECT_EQ(test, tail->outcome[0].pass_bp, (u16)0);
+		KUNIT_EXPECT_GE(test, tail->outcome[0].nr_obs, (u8)1);
+		if (i < 4) {
+			KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, tail);
+			KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, (unsigned int)i);
+			KUNIT_EXPECT_FALSE(test, !!(tail->outcome[0].flags &
+					DAMOS_OUTCOME_F_TAIL_DEFER));
+			KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(f->c,
+					tail, f->s));
+			if (IS_ENABLED(CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM))
+				KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(f->c,
+						tail, f->s), max(ALIGN(
+						damon_sz_region(tail) / 100,
+						f->c->min_region_sz),
+						f->c->min_region_sz));
+		} else {
+			KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+			KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+			KUNIT_EXPECT_TRUE(test, !!(tail->outcome[0].flags &
+					DAMOS_OUTCOME_F_TAIL_DEFER));
+			KUNIT_EXPECT_EQ(test, tail->outcome[0].backoff_until, 1020UL);
+			KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(f->c,
+					tail, f->s));
+			f->c->passed_sample_intervals = 1020;
+			KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(f->c,
+					tail, f->s));
+		}
+		r = tail;
+	}
+}
+
+static void damon_test_outcome_qsplit_reprobe(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damos_outcome_state *head, *tail;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	head = &f->r->outcome[0];
+	head->pass_bp = 4000;
+	head->nr_obs = 3;
+	head->zero_streak = 3;
+	head->backoff_exp = 2;
+	head->backoff_until = f->c->passed_sample_intervals;
+	head->flags = DAMOS_OUTCOME_F_TAIL_DEFER;
+	f->s->outcome_qsplit_tail = f->r;
+	f->s->outcome_qsplit_run = 2;
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(f->c, f->r, f->s));
+	damos_apply_scheme(f->c, f->t, f->r, f->s);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+	tail = &damon_next_region(f->r)->outcome[0];
+	KUNIT_EXPECT_EQ(test, head->backoff_exp, (u8)3);
+	KUNIT_EXPECT_EQ(test, head->backoff_until, 1160UL);
+	KUNIT_EXPECT_EQ(test, tail->pass_bp, (u16)2000);
+	KUNIT_EXPECT_EQ(test, tail->nr_obs, (u8)4);
+	KUNIT_EXPECT_EQ(test, tail->zero_streak, head->zero_streak);
+	KUNIT_EXPECT_EQ(test, tail->backoff_exp, head->backoff_exp);
+	KUNIT_EXPECT_EQ(test, tail->backoff_until, head->backoff_until);
+	KUNIT_EXPECT_EQ(test, tail->flags, head->flags);
+	KUNIT_EXPECT_FALSE(test, !!(tail->flags & DAMOS_OUTCOME_F_TAIL_DEFER));
+	KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+
+	/* 单独验证复制路径清除尾标志，而非依赖 apply 入口清除。 */
+	head->flags = DAMOS_OUTCOME_F_COLD | DAMOS_OUTCOME_F_TAIL_DEFER;
+	damos_outcome_propagate_split(f->c, f->r, damon_next_region(f->r),
+			f->s, true, SZ_1M, 0);
+	KUNIT_EXPECT_EQ(test, tail->flags, (u8)DAMOS_OUTCOME_F_COLD);
+	KUNIT_EXPECT_EQ(test, head->flags,
+			(u8)(DAMOS_OUTCOME_F_COLD | DAMOS_OUTCOME_F_TAIL_DEFER));
+}
+
+static void damon_test_outcome_qsplit_merge(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damon_region *tail;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	KUNIT_ASSERT_EQ(test, damon_split_region_at(f->t, f->r, SZ_4M), 0);
+	tail = damon_next_region(f->r);
+	KUNIT_EXPECT_TRUE(test, damos_outcome_merge_ok(f->c, f->r, tail));
+	/* 非当前 scheme 的槽位也必须受保护。 */
+	tail->outcome[1].flags = DAMOS_OUTCOME_F_TAIL_DEFER;
+	KUNIT_EXPECT_FALSE(test, damos_outcome_merge_ok(f->c, f->r, tail));
+	tail->outcome[1].flags = 0;
+	tail->outcome[1].backoff_until = 1020;
+	KUNIT_EXPECT_FALSE(test, damos_outcome_merge_ok(f->c, f->r, tail));
+	f->r->outcome[1].backoff_until = 1020;
+	KUNIT_EXPECT_TRUE(test, damos_outcome_merge_ok(f->c, f->r, tail));
+	f->r->outcome[1].backoff_until = 0;
+	tail->outcome[1].flags = DAMOS_OUTCOME_F_TAIL_DEFER;
+	/* 隔离 apply 快合并路径，不触发新的 scheme 动作。 */
+	f->s->next_apply_sis = 1020;
+	f->c->attrs.max_nr_regions = 3;
+	damos_apply_target(f->c, f->t, SZ_8M);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+	f->c->attrs.max_nr_regions = 2;
+	damos_apply_target(f->c, f->t, SZ_8M);
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(f->t), 1U);
+	KUNIT_EXPECT_EQ(test, f->r->ar.end, (unsigned long)SZ_8M);
+	KUNIT_EXPECT_FALSE(test, !!(f->r->outcome[1].flags &
+			DAMOS_OUTCOME_F_TAIL_DEFER));
+}
+
+static void damon_test_outcome_qsplit_round_reset(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	damos_apply_scheme(f->c, f->t, f->r, f->s);
+	KUNIT_ASSERT_EQ(test, f->s->outcome_qsplit_run, 1U);
+	KUNIT_ASSERT_NOT_NULL(test, f->s->outcome_qsplit_tail);
+	/* 不再 apply，保证游标的清理由轮末完成，而非下一次复探。 */
+	f->c->ops.apply_scheme = NULL;
+	f->s->next_apply_sis = f->c->passed_sample_intervals + 1;
+	kdamond_apply_schemes(f->c);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 1U);
+	KUNIT_EXPECT_NOT_NULL(test, f->s->outcome_qsplit_tail);
+	f->s->next_apply_sis = f->c->passed_sample_intervals;
+	kdamond_apply_schemes(f->c);
+	KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+	KUNIT_EXPECT_EQ(test, f->s->next_apply_sis, 1020UL);
+}
+
+static void damon_test_outcome_qsplit_spatial_interaction(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damon_region *r, *tail;
+	unsigned int mode;
+	u8 temporary = DAMOS_OUTCOME_F_SPLIT_HOLD | DAMOS_OUTCOME_F_TAIL_DEFER;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	r = f->r;
+	f->s->next_apply_sis = 1020;
+	for (mode = 0; mode <= 2; mode++) {
+		outcome_spatial_mode = mode;
+		f->c->attrs.max_nr_regions = 3;
+		KUNIT_ASSERT_EQ(test, damon_split_region_at(f->t, r, SZ_4M), 0);
+		tail = damon_next_region(r);
+		r->outcome[0].flags = DAMOS_OUTCOME_F_SPLIT_HOLD;
+		tail->outcome[1].flags = DAMOS_OUTCOME_F_TAIL_DEFER;
+		tail->outcome[1].backoff_until = 1020;
+		KUNIT_EXPECT_EQ(test, damon_outcome_merge_compatible(f->c,
+				r, tail), mode == 0);
+		KUNIT_EXPECT_FALSE(test, damos_outcome_merge_ok(f->c, r, tail));
+		damos_apply_target(f->c, f->t, SZ_8M);
+		KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+		kdamond_merge_regions(f->c, 2, SZ_8M);
+		KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+
+		/* 单独验证空间保护，避免 TAIL_DEFER 掩盖缺失的 M3 检查。 */
+		tail->outcome[1].flags = 0;
+		tail->outcome[1].backoff_until = 0;
+		if (mode) {
+			damos_apply_target(f->c, f->t, SZ_8M);
+			KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+			kdamond_merge_regions(f->c, 2, SZ_8M);
+			KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+		}
+		tail->outcome[1].flags = DAMOS_OUTCOME_F_TAIL_DEFER;
+		tail->outcome[1].backoff_until = 1020;
+		/* 同时验证强制合并后的 MIXED 重建与临时标志清理。 */
+		r->outcome[2].nr_obs = tail->outcome[2].nr_obs = 1;
+		r->outcome[2].pass_bp = tail->outcome[2].pass_bp = 5000;
+		r->outcome[2].flags = DAMOS_OUTCOME_F_MIXED |
+				DAMOS_OUTCOME_F_COLD | temporary;
+		tail->outcome[2].flags = temporary;
+		f->c->attrs.max_nr_regions = 2;
+		if (mode == 1)
+			damos_apply_target(f->c, f->t, SZ_8M);
+		else
+			kdamond_merge_regions(f->c, 2, SZ_8M);
+		KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 1U);
+		KUNIT_EXPECT_EQ(test, r->outcome[0].flags & temporary, 0);
+		KUNIT_EXPECT_EQ(test, r->outcome[1].flags & temporary, 0);
+		KUNIT_EXPECT_EQ(test, r->outcome[2].flags,
+				DAMOS_OUTCOME_F_MIXED | DAMOS_OUTCOME_F_COLD);
+		/* 为下一轮测试恢复未观测状态。 */
+		damon_outcome_state_init(&r->outcome[0]);
+		damon_outcome_state_init(&r->outcome[1]);
+		damon_outcome_state_init(&r->outcome[2]);
+	}
+}
+
+static void damon_test_outcome_qsplit_pageout_reprobe(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damon_region *r, *tail, *next;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_PAGEOUT);
+	KUNIT_ASSERT_TRUE(test, damos_outcome_owned(f->c, f->s));
+	outcome_spatial_mode = 2;
+	outcome_qsplit_stride_slices = 1;
+	f->s->next_apply_sis = f->c->passed_sample_intervals;
+	r = f->r;
+	r->outcome[0].flags = DAMOS_OUTCOME_F_SPLIT_HOLD;
+	r->outcome[1].flags = DAMOS_OUTCOME_F_SPLIT_HOLD;
+	damon_do_apply_schemes(f->c, f->t, r);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+	tail = damon_next_region(r);
+	KUNIT_EXPECT_EQ(test, r->outcome[0].flags, DAMOS_OUTCOME_F_COLD);
+	KUNIT_EXPECT_EQ(test, tail->outcome[0].flags,
+			DAMOS_OUTCOME_F_SPLIT_HOLD | DAMOS_OUTCOME_F_TAIL_DEFER);
+	KUNIT_EXPECT_EQ(test, tail->outcome[0].pass_bp, 0);
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(f->c, tail, f->s));
+	damon_do_apply_schemes(f->c, f->t, tail);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 2U);
+
+	/* 已退避整段到期后再次切分，复制更新后的退避状态及 COLD 方向。 */
+	tail->outcome[0].zero_streak = 2;
+	tail->outcome[0].backoff_exp = 1;
+	f->c->passed_sample_intervals = tail->outcome[0].backoff_until;
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(f->c, tail, f->s));
+	damon_do_apply_schemes(f->c, f->t, tail);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 3U);
+	next = damon_next_region(tail);
+	KUNIT_EXPECT_EQ(test, tail->outcome[0].backoff_exp, 2);
+	KUNIT_EXPECT_EQ(test, tail->outcome[0].backoff_until, 1100UL);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].backoff_until, 1100UL);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].backoff_exp, 2);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].pass_bp, 0);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].nr_obs, tail->outcome[0].nr_obs);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].zero_streak,
+			tail->outcome[0].zero_streak);
+	KUNIT_EXPECT_EQ(test, next->outcome[0].flags, DAMOS_OUTCOME_F_COLD);
+	KUNIT_EXPECT_EQ(test, next->outcome[1].flags, DAMOS_OUTCOME_F_SPLIT_HOLD);
+	KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+}
+
+static void damon_test_outcome_qsplit_cursor_lifecycle(struct kunit *test)
+{
+	struct damon_test_qsplit *f;
+	struct damon_region *tail;
+	struct damon_ctx *src;
+	struct damos *scheme;
+	struct damos_quota q = {};
+	struct damos_watermarks w = {};
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	damon_test_qsplit_init(test, f, DAMOS_MIGRATE_HOT);
+	damos_apply_scheme(f->c, f->t, f->r, f->s);
+	tail = damon_next_region(f->r);
+	KUNIT_ASSERT_PTR_EQ(test, f->s->outcome_qsplit_tail, tail);
+	f->s->next_apply_sis = 1020;
+	f->c->attrs.max_nr_regions = 2;
+	damos_apply_target(f->c, f->t, SZ_8M);
+	KUNIT_ASSERT_EQ(test, damon_nr_regions(f->t), 1U);
+	KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+
+	damos_apply_scheme(f->c, f->t, f->r, f->s);
+	KUNIT_ASSERT_NOT_NULL(test, f->s->outcome_qsplit_tail);
+	src = damon_new_ctx();
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	q.outcome_disable = true;
+	scheme = damon_new_scheme(&f->s->pattern, DAMOS_MIGRATE_HOT,
+			100000, &q, &w, 0);
+	if (!scheme) {
+		damon_destroy_ctx(src);
+		KUNIT_FAIL(test, "scheme allocation failed");
+		return;
+	}
+	damon_add_scheme(src, scheme);
+	KUNIT_EXPECT_EQ(test, damon_commit_schemes(f->c, src), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->s->outcome_qsplit_tail, NULL);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_qsplit_run, 0U);
+	KUNIT_EXPECT_EQ(test, f->s->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+	damon_destroy_ctx(src);
+}
 #endif /* CONFIG_DAMON_OUTCOME_BACKOFF */
 #endif /* CONFIG_DAMON_OUTCOME_FEEDBACK */
 
@@ -2740,6 +3115,13 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_outcome_typed_failure),
 	KUNIT_CASE(damon_test_outcome_paddr_actions),
 	KUNIT_CASE(damon_test_outcome_spatial_refinement),
+	KUNIT_CASE(damon_test_outcome_qsplit_stride),
+	KUNIT_CASE(damon_test_outcome_qsplit_reprobe),
+	KUNIT_CASE(damon_test_outcome_qsplit_merge),
+	KUNIT_CASE(damon_test_outcome_qsplit_round_reset),
+	KUNIT_CASE(damon_test_outcome_qsplit_spatial_interaction),
+	KUNIT_CASE(damon_test_outcome_qsplit_pageout_reprobe),
+	KUNIT_CASE(damon_test_outcome_qsplit_cursor_lifecycle),
 #endif
 #endif
 	{},

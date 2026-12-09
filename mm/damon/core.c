@@ -453,7 +453,8 @@ static void damon_merge_outcome_state(struct damon_region *l,
 		sl->backoff_exp = min(sl->backoff_exp, sr->backoff_exp);
 		sl->backoff_until = min(sl->backoff_until, sr->backoff_until);
 		sl->flags = merged_flags &
-			~(DAMOS_OUTCOME_F_SPLIT_HOLD | DAMOS_OUTCOME_F_MIXED);
+			~(DAMOS_OUTCOME_F_SPLIT_HOLD | DAMOS_OUTCOME_F_MIXED |
+			  DAMOS_OUTCOME_F_TAIL_DEFER);
 		if (sl->nr_obs && (merged_flags & DAMOS_OUTCOME_F_MIXED) &&
 				sl->pass_bp >= DAMOS_OUTCOME_MIX_MIN_BP &&
 				sl->pass_bp <= 10000 - DAMOS_OUTCOME_MIX_MIN_BP)
@@ -919,6 +920,8 @@ struct damos *damon_new_scheme(struct damos_access_pattern *pattern,
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
 	scheme->outcome_slot = DAMOS_OUTCOME_SLOT_NONE;
 	scheme->last_outcome_fail_class = DAMOS_OUTCOME_FAIL_NONE;
+	scheme->outcome_qsplit_tail = NULL;
+	scheme->outcome_qsplit_run = 0;
 #endif
 
 	return scheme;
@@ -1760,6 +1763,10 @@ static int damon_commit_schemes(struct damon_ctx *dst, struct damon_ctx *src)
 					&src_scheme->migrate_dests) ||
 				!damos_ops_filters_equal(
 					dst_scheme, src_scheme);
+
+			/* Commit 后目标区域可能被替换，游标不得跨提交保留。 */
+			dst_scheme->outcome_qsplit_tail = NULL;
+			dst_scheme->outcome_qsplit_run = 0;
 #endif
 			err = damos_commit(dst_scheme, src_scheme);
 			if (err)
@@ -3033,6 +3040,80 @@ static bool damos_outcome_backed_off(struct damon_ctx *c,
 			r->outcome[s->outcome_slot].backoff_until);
 }
 
+/* 同轮同一未验证尾链的连续低良率切片数（默认 4 片） */
+static unsigned int outcome_qsplit_stride_slices __read_mostly = 4;
+module_param(outcome_qsplit_stride_slices, uint, 0600);
+
+/* 配额切分后：同步通过率权重供 M1 压权，已退避整段复探同步退避，新区间步进后延后尾段 */
+static void damos_outcome_propagate_split(struct damon_ctx *c,
+		struct damon_region *r, struct damon_region *tail,
+		struct damos *s, bool pre_backed, unsigned long sz_tried,
+		unsigned long sz_applied)
+{
+	struct damos_outcome_state *st_r, *st_t;
+	unsigned int stride;
+
+	if (!tail || !damos_outcome_owned(c, s))
+		return;
+	st_r = &r->outcome[s->outcome_slot];
+	st_t = &tail->outcome[s->outcome_slot];
+	if (pre_backed) {
+		*st_t = *st_r;
+		st_t->flags &= ~DAMOS_OUTCOME_F_TAIL_DEFER;
+		s->outcome_qsplit_tail = NULL;
+		s->outcome_qsplit_run = 0;
+		return;
+	}
+	if (!sz_tried)
+		return;
+	st_t->pass_bp = st_r->pass_bp;
+	if (!st_t->nr_obs)
+		st_t->nr_obs = 1;
+	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF))
+		return;
+	if (damos_outcome_ratio_bp(sz_applied, sz_tried) <
+			READ_ONCE(outcome_low_bp)) {
+		stride = max(1U, READ_ONCE(outcome_qsplit_stride_slices));
+		s->outcome_qsplit_run++;
+		if (s->outcome_qsplit_run >= stride) {
+			st_t->backoff_until = c->passed_sample_intervals +
+					damos_outcome_apply_sis(c, s);
+			st_t->flags |= DAMOS_OUTCOME_F_TAIL_DEFER;
+			s->outcome_qsplit_tail = NULL;
+			s->outcome_qsplit_run = 0;
+		} else {
+			s->outcome_qsplit_tail = tail;
+		}
+	} else {
+		s->outcome_qsplit_tail = NULL;
+		s->outcome_qsplit_run = 0;
+	}
+}
+
+/* 合并保护：退避状态不一致或存在延后尾段时跳过合并 */
+static bool damos_outcome_merge_ok(struct damon_ctx *c,
+		struct damon_region *l, struct damon_region *r)
+{
+	int i;
+
+	if (!c || !IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF))
+		return true;
+	for (i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++) {
+		bool l_bo, r_bo;
+
+		if ((l->outcome[i].flags | r->outcome[i].flags) &
+				DAMOS_OUTCOME_F_TAIL_DEFER)
+			return false;
+		l_bo = time_before(c->passed_sample_intervals,
+				l->outcome[i].backoff_until);
+		r_bo = time_before(c->passed_sample_intervals,
+				r->outcome[i].backoff_until);
+		if (l_bo != r_bo)
+			return false;
+	}
+	return true;
+}
+
 /* 直方图中 region 在当前 scheme 槽位下的有效字节数 */
 static unsigned long damos_outcome_hist_sz(struct damon_ctx *c,
 		struct damon_region *r, struct damos *s)
@@ -3064,6 +3145,15 @@ static inline bool damos_outcome_backed_off(struct damon_ctx *c,
 		struct damon_region *r, struct damos *s)
 {
 	return false;
+}
+static inline void damos_outcome_propagate_split(struct damon_ctx *c,
+		struct damon_region *r, struct damon_region *tail,
+		struct damos *s, bool pre_backed, unsigned long sz_tried,
+		unsigned long sz_applied) {}
+static inline bool damos_outcome_merge_ok(struct damon_ctx *c,
+		struct damon_region *l, struct damon_region *r)
+{
+	return true;
 }
 static inline unsigned long damos_outcome_hist_sz(struct damon_ctx *c,
 		struct damon_region *r, struct damos *s)
@@ -3111,6 +3201,8 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 	struct timespec64 begin, end;
 	unsigned long sz_applied = 0;
 	unsigned long sz_ops_filter_passed = 0;
+	struct damon_region *split_tail = NULL;
+	bool pre_backed = false;
 	/*
 	 * We plan to support multiple context per kdamond, as DAMON sysfs
 	 * implies with 'nr_contexts' file.  Nevertheless, only single context
@@ -3141,13 +3233,24 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 	}
 
 	if (c->ops.apply_scheme) {
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		if (damos_outcome_owned(c, s)) {
+			pre_backed = r->outcome[s->outcome_slot].backoff_exp > 0;
+			r->outcome[s->outcome_slot].flags &=
+					~DAMOS_OUTCOME_F_TAIL_DEFER;
+			if (s->outcome_qsplit_tail != r)
+				s->outcome_qsplit_run = 0;
+			s->outcome_qsplit_tail = NULL;
+		}
+#endif
 		if (damos_quota_is_set(quota) &&
 				quota->charged_sz + sz > quota->esz) {
 			sz = ALIGN_DOWN(quota->esz - quota->charged_sz,
 					c->min_region_sz);
 			if (!sz)
 				goto update_stat;
-			damon_split_region_at(t, r, sz);
+			if (!damon_split_region_at(t, r, sz))
+				split_tail = damon_next_region(r);
 		}
 		if (damos_core_filter_out(c, t, r, s))
 			return;
@@ -3161,6 +3264,8 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 				&sz_ops_filter_passed);
 		damos_outcome_update(c, r, s, sz, sz_ops_filter_passed,
 				sz_applied);
+		damos_outcome_propagate_split(c, r, split_tail, s, pre_backed,
+				sz, sz_applied);
 		damos_walk_call_walk(c, t, r, s, sz_ops_filter_passed);
 		ktime_get_coarse_ts64(&end);
 		quota->total_charged_ns += timespec64_to_ns(&end) -
@@ -3208,6 +3313,9 @@ static void damon_do_apply_schemes(struct damon_ctx *c,
 					s->outcome_slot);
 			continue;
 		}
+		if (damos_outcome_owned(c, s))
+			r->outcome[s->outcome_slot].flags &=
+					~DAMOS_OUTCOME_F_TAIL_DEFER;
 #endif
 
 		if (s->max_nr_snapshots &&
@@ -3269,8 +3377,23 @@ static void damos_apply_target(struct damon_ctx *c, struct damon_target *t,
 		if (r->ar.end - prev_r->ar.start > max_region_sz)
 			continue;
 		if (damon_nr_regions(t) < c->attrs.max_nr_regions &&
-				!damon_outcome_merge_compatible(c, prev_r, r))
+				(!damon_outcome_merge_compatible(c, prev_r, r) ||
+				 !damos_outcome_merge_ok(c, prev_r, r)))
 			continue;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		/* 合并会改变尾链边界，且右 region 即将释放。 */
+		{
+			struct damos *s;
+
+			damon_for_each_scheme(s, c) {
+				if (s->outcome_qsplit_tail == r ||
+						s->outcome_qsplit_tail == prev_r) {
+					s->outcome_qsplit_tail = NULL;
+					s->outcome_qsplit_run = 0;
+				}
+			}
+		}
+#endif
 		/* apply 路径快合并同样保留多槽位反馈历史与退避下界 */
 		damon_merge_outcome_state(prev_r, r);
 		prev_r->ar.end = r->ar.end;
@@ -3868,6 +3991,10 @@ static void kdamond_apply_schemes(struct damon_ctx *c)
 		damos_walk_complete(c, s);
 		damos_set_next_apply_sis(s, c);
 		s->last_applied = NULL;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		s->outcome_qsplit_tail = NULL;
+		s->outcome_qsplit_run = 0;
+#endif
 		damos_trace_stat(c, s);
 	}
 	mutex_unlock(&c->walk_control_lock);
@@ -3970,6 +4097,7 @@ static void __damon_merge_regions_of(struct damon_ctx *c,
 						st->backoff_until = 0;
 						st->zero_streak = 0;
 						st->backoff_exp = 0;
+						st->flags &= ~DAMOS_OUTCOME_F_TAIL_DEFER;
 					}
 					st->flags &= ~DAMOS_OUTCOME_F_SPLIT_HOLD;
 				}
@@ -3987,7 +4115,9 @@ static void __damon_merge_regions_of(struct damon_ctx *c,
 			goto set_prev_continue;
 		if (damon_sz_region(prev) + damon_sz_region(r) > sz_limit)
 			goto set_prev_continue;
-		if (respect_outcome && !damon_outcome_merge_compatible(c, prev, r))
+		if (respect_outcome &&
+				(!damon_outcome_merge_compatible(c, prev, r) ||
+				 !damos_outcome_merge_ok(c, prev, r)))
 			goto set_prev_continue;
 		damon_merge_two_regions(t, prev, r);
 		continue;
@@ -4027,10 +4157,14 @@ static void kdamond_merge_regions(struct damon_ctx *c, unsigned int threshold,
 	unsigned int nr_regions;
 	unsigned int max_thres;
 	bool count_age = true;
-#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	bool respect_outcome = !!READ_ONCE(outcome_spatial_mode);
-#else
 	bool respect_outcome = false;
+
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* 达到区域上限即允许收敛；qsplit 与 spatial_mode 独立。 */
+	nr_regions = 0;
+	damon_for_each_target(t, c)
+		nr_regions += damon_nr_regions(t);
+	respect_outcome = nr_regions < c->attrs.max_nr_regions;
 #endif
 
 	max_thres = c->attrs.aggr_interval /
