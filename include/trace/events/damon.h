@@ -201,6 +201,105 @@ TRACE_EVENT(damon_aggregated,
 			__entry->nr_accesses, __entry->age)
 );
 
+TRACE_EVENT(damos_outcome_update,
+
+	TP_PROTO(unsigned long start, unsigned long end,
+		 unsigned long sz_tried, unsigned long sz_passed,
+		 unsigned long sz_applied, unsigned int pass_bp,
+		 unsigned int zero_streak, unsigned int backoff_exp,
+		 unsigned long backoff_until),
+
+	TP_ARGS(start, end, sz_tried, sz_passed, sz_applied, pass_bp,
+		zero_streak, backoff_exp, backoff_until),
+
+	TP_STRUCT__entry(
+		__field(unsigned long, start)
+		__field(unsigned long, end)
+		__field(unsigned long, sz_tried)
+		__field(unsigned long, sz_passed)
+		__field(unsigned long, sz_applied)
+		__field(unsigned int, pass_bp)
+		__field(unsigned int, zero_streak)
+		__field(unsigned int, backoff_exp)
+		__field(unsigned long, backoff_until)
+	),
+
+	TP_fast_assign(
+		__entry->start = start;
+		__entry->end = end;
+		__entry->sz_tried = sz_tried;
+		__entry->sz_passed = sz_passed;
+		__entry->sz_applied = sz_applied;
+		__entry->pass_bp = pass_bp;
+		__entry->zero_streak = zero_streak;
+		__entry->backoff_exp = backoff_exp;
+		__entry->backoff_until = backoff_until;
+	),
+
+	TP_printk("%lu-%lu tried=%lu passed=%lu applied=%lu pass_bp=%u streak=%u exp=%u until=%lu",
+		  __entry->start, __entry->end, __entry->sz_tried,
+		  __entry->sz_passed, __entry->sz_applied, __entry->pass_bp,
+		  __entry->zero_streak, __entry->backoff_exp,
+		  __entry->backoff_until)
+);
+
+TRACE_EVENT(damos_outcome_skip,
+
+	TP_PROTO(unsigned long start, unsigned long end,
+		 unsigned long backoff_until, unsigned long passed_sis),
+
+	TP_ARGS(start, end, backoff_until, passed_sis),
+
+	TP_STRUCT__entry(
+		__field(unsigned long, start)
+		__field(unsigned long, end)
+		__field(unsigned long, backoff_until)
+		__field(unsigned long, passed_sis)
+	),
+
+	TP_fast_assign(
+		__entry->start = start;
+		__entry->end = end;
+		__entry->backoff_until = backoff_until;
+		__entry->passed_sis = passed_sis;
+	),
+
+	TP_printk("%lu-%lu until=%lu now=%lu",
+		  __entry->start, __entry->end, __entry->backoff_until,
+		  __entry->passed_sis)
+);
+
+TRACE_EVENT(damos_outcome_quota,
+
+	TP_PROTO(unsigned int raw_min_score, unsigned int eff_min_score,
+		 unsigned long raw_total_sz, unsigned long eff_total_sz,
+		 unsigned int nr_backed_off),
+
+	TP_ARGS(raw_min_score, eff_min_score, raw_total_sz, eff_total_sz,
+		nr_backed_off),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, raw_min_score)
+		__field(unsigned int, eff_min_score)
+		__field(unsigned long, raw_total_sz)
+		__field(unsigned long, eff_total_sz)
+		__field(unsigned int, nr_backed_off)
+	),
+
+	TP_fast_assign(
+		__entry->raw_min_score = raw_min_score;
+		__entry->eff_min_score = eff_min_score;
+		__entry->raw_total_sz = raw_total_sz;
+		__entry->eff_total_sz = eff_total_sz;
+		__entry->nr_backed_off = nr_backed_off;
+	),
+
+	TP_printk("raw_min=%u eff_min=%u raw_sz=%lu eff_sz=%lu backed_off=%u",
+		  __entry->raw_min_score, __entry->eff_min_score,
+		  __entry->raw_total_sz, __entry->eff_total_sz,
+		  __entry->nr_backed_off)
+);
+
 #endif /* _TRACE_DAMON_H */
 
 /* This part must be outside protection */
