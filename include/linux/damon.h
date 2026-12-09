@@ -6,6 +6,7 @@
 #ifndef _DAMON_H_
 #define _DAMON_H_
 
+#include <linux/bits.h>
 #include <linux/math64.h>
 #include <linux/memcontrol.h>
 #include <linux/mutex.h>
@@ -19,6 +20,28 @@
 #define DAMON_MAX_PROBES	(4)
 /* Max priority score for DAMON-based operation schemes */
 #define DAMOS_MAX_SCORE		(99)
+
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+#define DAMOS_OUTCOME_MAX_SLOTS	(4)
+#define DAMOS_OUTCOME_SLOT_NONE	U8_MAX
+#define DAMOS_OUTCOME_F_COLD	BIT(0)
+
+enum damos_outcome_fail_class {
+	DAMOS_OUTCOME_FAIL_NONE = 0,
+	DAMOS_OUTCOME_FAIL_FILTER,
+	DAMOS_OUTCOME_FAIL_ALLOC,
+	DAMOS_OUTCOME_FAIL_ISOLATE,
+};
+
+struct damos_outcome_state {
+	unsigned long backoff_until;
+	u16 pass_bp;
+	u8 nr_obs;
+	u8 zero_streak;
+	u8 backoff_exp;
+	u8 flags;
+};
+#endif
 
 /**
  * struct damon_addr_range - Represents an address region of [@start, @end).
@@ -75,12 +98,8 @@ struct damon_region {
 	unsigned int last_nr_accesses;
 	unsigned char last_probe_hits[DAMON_MAX_PROBES];
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	/* DAMOS 动作结果反馈状态 */
-	unsigned long outcome_backoff_until;
-	u16 outcome_pass_bp;
-	u8 outcome_nr_obs;
-	u8 outcome_zero_streak;
-	u8 outcome_backoff_exp;
+	/* DAMOS 每 scheme 独立结果反馈状态槽 */
+	struct damos_outcome_state outcome[DAMOS_OUTCOME_MAX_SLOTS];
 #endif
 };
 
@@ -312,6 +331,9 @@ struct damos_quota {
 
 	/* For feedback loop */
 	unsigned long esz_bp;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	bool outcome_disable;
+#endif
 };
 
 /**
@@ -590,8 +612,9 @@ struct damos {
 	bool core_filters_default_reject;
 	bool ops_filters_default_reject;
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	/* 是否为本 context 中读写 region 结果反馈状态的 scheme */
-	bool outcome_owner;
+	/* 该 scheme 分配的结果反馈槽位与最近一次迁移失败类型 */
+	u8 outcome_slot;
+	u8 last_outcome_fail_class;
 #endif
 	/* Additional set of &struct damos_filter for &action. */
 	struct list_head core_filters;

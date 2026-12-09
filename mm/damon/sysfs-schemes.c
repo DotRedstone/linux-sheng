@@ -1688,6 +1688,9 @@ struct damon_sysfs_quotas {
 	enum damos_quota_goal_tuner goal_tuner;
 	unsigned int fail_charge_num;
 	unsigned int fail_charge_denom;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	bool outcome_disable;
+#endif
 };
 
 static struct damon_sysfs_quotas *damon_sysfs_quotas_alloc(void)
@@ -1904,6 +1907,31 @@ static ssize_t fail_charge_denom_store(struct kobject *kobj,
 	return count;
 }
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static ssize_t outcome_feedback_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_quotas *quotas = container_of(kobj,
+			struct damon_sysfs_quotas, kobj);
+
+	return sysfs_emit(buf, "%c\n", quotas->outcome_disable ? 'N' : 'Y');
+}
+
+static ssize_t outcome_feedback_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct damon_sysfs_quotas *quotas = container_of(kobj,
+			struct damon_sysfs_quotas, kobj);
+	bool val;
+	int err = kstrtobool(buf, &val);
+
+	if (err)
+		return err;
+	quotas->outcome_disable = !val;
+	return count;
+}
+#endif
+
 static void damon_sysfs_quotas_release(struct kobject *kobj)
 {
 	kfree(container_of(kobj, struct damon_sysfs_quotas, kobj));
@@ -1930,6 +1958,11 @@ static struct kobj_attribute damon_sysfs_quotas_fail_charge_num_attr =
 static struct kobj_attribute damon_sysfs_quotas_fail_charge_denom_attr =
 		__ATTR_RW_MODE(fail_charge_denom, 0600);
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static struct kobj_attribute damon_sysfs_quotas_outcome_feedback_attr =
+		__ATTR_RW_MODE(outcome_feedback, 0600);
+#endif
+
 static struct attribute *damon_sysfs_quotas_attrs[] = {
 	&damon_sysfs_quotas_ms_attr.attr,
 	&damon_sysfs_quotas_sz_attr.attr,
@@ -1938,6 +1971,9 @@ static struct attribute *damon_sysfs_quotas_attrs[] = {
 	&damon_sysfs_quotas_goal_tuner_attr.attr,
 	&damon_sysfs_quotas_fail_charge_num_attr.attr,
 	&damon_sysfs_quotas_fail_charge_denom_attr.attr,
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	&damon_sysfs_quotas_outcome_feedback_attr.attr,
+#endif
 	NULL,
 };
 ATTRIBUTE_GROUPS(damon_sysfs_quotas);
@@ -2996,6 +3032,9 @@ static struct damos *damon_sysfs_mk_scheme(
 		.goal_tuner = sysfs_quotas->goal_tuner,
 		.fail_charge_num = sysfs_quotas->fail_charge_num,
 		.fail_charge_denom = sysfs_quotas->fail_charge_denom,
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		.outcome_disable = sysfs_quotas->outcome_disable,
+#endif
 	};
 	struct damos_watermarks wmarks = {
 		.metric = sysfs_wmarks->metric,
