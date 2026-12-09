@@ -10,6 +10,7 @@
 #include <linux/damon.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
+#include <linux/math64.h>
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/psi.h>
@@ -142,6 +143,13 @@ struct damon_region *damon_new_region(unsigned long start, unsigned long end)
 
 	region->age = 0;
 	region->last_nr_accesses = 0;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	region->outcome_backoff_until = 0;
+	region->outcome_pass_bp = 10000;
+	region->outcome_nr_obs = 0;
+	region->outcome_zero_streak = 0;
+	region->outcome_backoff_exp = 0;
+#endif
 
 	return region;
 }
@@ -456,6 +464,9 @@ struct damos *damon_new_scheme(struct damos_access_pattern *pattern,
 
 	scheme->migrate_dests = (struct damos_migrate_dests){};
 	scheme->target_nid = target_nid;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	scheme->outcome_owner = false;
+#endif
 
 	return scheme;
 }
@@ -473,6 +484,17 @@ static void damos_set_next_apply_sis(struct damos *s, struct damon_ctx *ctx)
 
 void damon_add_scheme(struct damon_ctx *ctx, struct damos *s)
 {
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	struct damos *siter;
+	bool owned = false;
+
+	/* 每个 context 仅首个迁移类 scheme 拥有 region 结果状态 */
+	damon_for_each_scheme(siter, ctx)
+		owned |= siter->outcome_owner;
+	s->outcome_owner = !owned &&
+		(s->action == DAMOS_MIGRATE_HOT ||
+		 s->action == DAMOS_MIGRATE_COLD);
+#endif
 	list_add_tail(&s->list, &ctx->schemes);
 	damos_set_next_apply_sis(s, ctx);
 }
@@ -2098,6 +2120,134 @@ static void damos_walk_cancel(struct damon_ctx *ctx)
 	mutex_unlock(&ctx->walk_control_lock);
 }
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+/* 结果反馈可调参数 */
+static unsigned int outcome_floor_bp __read_mostly = 100;
+module_param(outcome_floor_bp, uint, 0600);
+static unsigned int outcome_low_bp __read_mostly = 100;
+module_param(outcome_low_bp, uint, 0600);
+static unsigned int outcome_streak_thresh __read_mostly = 2;
+module_param(outcome_streak_thresh, uint, 0600);
+static unsigned int outcome_max_exp __read_mostly = 5;
+module_param(outcome_max_exp, uint, 0600);
+/*
+ * 退避中的 region 是否从 quota 直方图中排除（eff_sz = 0）。
+ * 置 0 即 R6 的 outcome_m2_nohist 子组：M2 仍在 apply 点跳过退避 region，
+ * 但直方图按未退避处理，用于把 M2 的效果与直方图同步分开归因。
+ */
+static bool outcome_hist_skip_backoff __read_mostly = true;
+module_param(outcome_hist_skip_backoff, bool, 0600);
+
+/* 仅迁移类 action 的 owner scheme 读写 region 状态 */
+static bool damos_outcome_owned(struct damos *s)
+{
+	return s->outcome_owner &&
+		(s->action == DAMOS_MIGRATE_HOT ||
+		 s->action == DAMOS_MIGRATE_COLD);
+}
+
+static unsigned long damos_outcome_apply_sis(struct damon_ctx *c,
+		struct damos *s)
+{
+	unsigned long sample = c->attrs.sample_interval ?
+		c->attrs.sample_interval : 1;
+	unsigned long apply = s->apply_interval_us ?
+		s->apply_interval_us : c->attrs.aggr_interval;
+
+	return max(apply / sample, 1UL);
+}
+
+/* 由一次实际 apply 的结果更新 region 状态 */
+static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
+		struct damos *s, unsigned long sz_tried,
+		unsigned long sz_passed, unsigned long sz_applied)
+{
+	unsigned int p, a, exp;
+	unsigned int low_bp = READ_ONCE(outcome_low_bp);
+	unsigned int streak_thresh = READ_ONCE(outcome_streak_thresh);
+	unsigned int max_exp = READ_ONCE(outcome_max_exp);
+
+	if (!damos_outcome_owned(s) || !sz_tried)
+		return;
+	p = mult_frac(min(sz_passed, sz_tried), 10000UL, sz_tried);
+	a = mult_frac(min(sz_applied, sz_tried), 10000UL, sz_tried);
+
+	r->outcome_pass_bp = r->outcome_nr_obs ?
+		(r->outcome_pass_bp + p) / 2 : p;
+	if (r->outcome_nr_obs < U8_MAX)
+		r->outcome_nr_obs++;
+
+	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF))
+		goto trace;
+	if (a < low_bp) {
+		if (r->outcome_zero_streak < U8_MAX)
+			r->outcome_zero_streak++;
+		if (r->outcome_zero_streak >= streak_thresh && max_exp) {
+			exp = min_t(unsigned int, r->outcome_backoff_exp + 1,
+					min(max_exp, 10U));
+			r->outcome_backoff_exp = exp;
+			r->outcome_backoff_until = c->passed_sample_intervals +
+				(damos_outcome_apply_sis(c, s) << exp);
+		}
+	} else {
+		r->outcome_zero_streak = 0;
+		r->outcome_backoff_exp = 0;
+		r->outcome_backoff_until = 0;
+	}
+trace:
+	trace_damos_outcome_update(r->ar.start, r->ar.end, sz_tried,
+			sz_passed, sz_applied, r->outcome_pass_bp,
+			r->outcome_zero_streak, r->outcome_backoff_exp,
+			r->outcome_backoff_until);
+}
+
+static bool damos_outcome_backed_off(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF) ||
+			!damos_outcome_owned(s))
+		return false;
+	return time_before(c->passed_sample_intervals,
+			r->outcome_backoff_until);
+}
+
+/* 直方图中 region 的有效字节数 */
+static unsigned long damos_outcome_hist_sz(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	unsigned long sz = damon_sz_region(r);
+	unsigned int bp;
+
+	if (!damos_outcome_owned(s))
+		return sz;
+	if (READ_ONCE(outcome_hist_skip_backoff) &&
+			damos_outcome_backed_off(c, r, s))
+		return 0;
+	if (IS_ENABLED(CONFIG_DAMON_OUTCOME_M0_LASTZERO))
+		return (r->outcome_nr_obs && !r->outcome_pass_bp) ? 0 : sz;
+	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM))
+		return sz;
+	bp = clamp_t(unsigned int, max_t(unsigned int, r->outcome_pass_bp,
+				READ_ONCE(outcome_floor_bp)), 1, 10000);
+	sz = mult_frac(sz, (unsigned long)bp, 10000UL);
+	return max(ALIGN(sz, c->min_region_sz), c->min_region_sz);
+}
+#else
+static inline void damos_outcome_update(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s, unsigned long sz_tried,
+		unsigned long sz_passed, unsigned long sz_applied) {}
+static inline bool damos_outcome_backed_off(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	return false;
+}
+static inline unsigned long damos_outcome_hist_sz(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	return damon_sz_region(r);
+}
+#endif
+
 static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 		struct damon_region *r, struct damos *s)
 {
@@ -2150,6 +2300,8 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 				damon_nr_regions(t), do_trace);
 		sz_applied = c->ops.apply_scheme(c, t, r, s,
 				&sz_ops_filter_passed);
+		damos_outcome_update(c, r, s, sz, sz_ops_filter_passed,
+				sz_applied);
 		damos_walk_call_walk(c, t, r, s, sz_ops_filter_passed);
 		ktime_get_coarse_ts64(&end);
 		quota->total_charged_ns += timespec64_to_ns(&end) -
@@ -2190,6 +2342,15 @@ static void damon_do_apply_schemes(struct damon_ctx *c,
 
 		if (damos_skip_charged_region(t, r, s, c->min_region_sz))
 			continue;
+
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		if (damos_outcome_backed_off(c, r, s)) {
+			trace_damos_outcome_skip(r->ar.start, r->ar.end,
+					r->outcome_backoff_until,
+					c->passed_sample_intervals);
+			continue;
+		}
+#endif
 
 		if (s->max_nr_snapshots &&
 				s->max_nr_snapshots <= s->stat.nr_snapshots)
@@ -2541,7 +2702,7 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 				continue;
 			score = c->ops.get_scheme_score(c, r, s);
 			c->regions_score_histogram[score] +=
-				damon_sz_region(r);
+				damos_outcome_hist_sz(c, r, s);
 			if (score > max_score)
 				max_score = score;
 		}
@@ -2554,6 +2715,46 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 			break;
 	}
 	quota->min_score = score;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	if (damos_outcome_owned(s) && trace_damos_outcome_quota_enabled()) {
+		unsigned long raw_total_sz = 0, eff_total_sz = 0, raw_cum;
+		unsigned int raw_max_score = 0, raw_min_score;
+		unsigned int nr_backed_off = 0;
+
+		for (score = 0; score <= max_score; score++)
+			eff_total_sz += c->regions_score_histogram[score];
+
+		memset(c->regions_score_histogram, 0,
+				sizeof(*c->regions_score_histogram) *
+				(DAMOS_MAX_SCORE + 1));
+		damon_for_each_target(t, c) {
+			damon_for_each_region(r, t) {
+				unsigned long sz;
+
+				if (!__damos_valid_target(r, s))
+					continue;
+				if (damos_core_filter_out(c, t, r, s))
+					continue;
+				if (damos_outcome_backed_off(c, r, s))
+					nr_backed_off++;
+				sz = damon_sz_region(r);
+				score = c->ops.get_scheme_score(c, r, s);
+				c->regions_score_histogram[score] += sz;
+				raw_total_sz += sz;
+				if (score > raw_max_score)
+					raw_max_score = score;
+			}
+		}
+		for (raw_cum = 0, score = raw_max_score; ; score--) {
+			raw_cum += c->regions_score_histogram[score];
+			if (raw_cum >= quota->esz || !score)
+				break;
+		}
+		raw_min_score = score;
+		trace_damos_outcome_quota(raw_min_score, quota->min_score,
+				raw_total_sz, eff_total_sz, nr_backed_off);
+	}
+#endif
 }
 
 static void damos_trace_stat(struct damon_ctx *c, struct damos *s)
@@ -2641,6 +2842,23 @@ static void damon_merge_two_regions(struct damon_target *t,
 			(sz_l + sz_r);
 	l->nr_accesses_bp = l->nr_accesses * 10000;
 	l->age = (l->age * sz_l + r->age * sz_r) / (sz_l + sz_r);
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* pass_bp 字节加权守恒；退避字段取 min，merge 不延长退避 */
+	{
+		unsigned long pl = l->outcome_nr_obs ? l->outcome_pass_bp : 10000;
+		unsigned long pr = r->outcome_nr_obs ? r->outcome_pass_bp : 10000;
+
+		l->outcome_pass_bp = (u16)div64_u64((u64)pl * sz_l +
+				(u64)pr * sz_r, sz_l + sz_r);
+		l->outcome_nr_obs = min(l->outcome_nr_obs, r->outcome_nr_obs);
+		l->outcome_zero_streak = min(l->outcome_zero_streak,
+				r->outcome_zero_streak);
+		l->outcome_backoff_exp = min(l->outcome_backoff_exp,
+				r->outcome_backoff_exp);
+		l->outcome_backoff_until = min(l->outcome_backoff_until,
+				r->outcome_backoff_until);
+	}
+#endif
 	l->ar.end = r->ar.end;
 	damon_verify_merge_two_regions(l, r);
 	damon_destroy_region(r, t);
@@ -2680,6 +2898,15 @@ static void damon_merge_regions_of(struct damon_target *t, unsigned int thres,
 			r->age = 0;
 		else
 			r->age++;
+
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+		/* 访问模式显著变化：提前结束退避 */
+		if (!r->age) {
+			r->outcome_backoff_until = 0;
+			r->outcome_zero_streak = 0;
+			r->outcome_backoff_exp = 0;
+		}
+#endif
 
 		if (prev && prev->ar.end == r->ar.start &&
 		    abs(prev->nr_accesses - r->nr_accesses) <= thres &&
@@ -2764,6 +2991,14 @@ static void damon_split_region_at(struct damon_target *t,
 	new->last_nr_accesses = r->last_nr_accesses;
 	new->nr_accesses_bp = r->nr_accesses_bp;
 	new->nr_accesses = r->nr_accesses;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* split 发生在 apply 前：两侧继承同一尝试前历史 */
+	new->outcome_backoff_until = r->outcome_backoff_until;
+	new->outcome_pass_bp = r->outcome_pass_bp;
+	new->outcome_nr_obs = r->outcome_nr_obs;
+	new->outcome_zero_streak = r->outcome_zero_streak;
+	new->outcome_backoff_exp = r->outcome_backoff_exp;
+#endif
 
 	damon_insert_region(new, r, damon_next_region(r), t);
 }

@@ -85,6 +85,14 @@ struct damon_region {
 	unsigned int age;
 /* private: Internal value for age calculation. */
 	unsigned int last_nr_accesses;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* DAMOS 动作结果反馈状态 */
+	unsigned long outcome_backoff_until;
+	u16 outcome_pass_bp;
+	u8 outcome_nr_obs;
+	u8 outcome_zero_streak;
+	u8 outcome_backoff_exp;
+#endif
 };
 
 /**
@@ -576,6 +584,10 @@ struct damos {
 	/* whether to reject core/ops filters umatched regions */
 	bool core_filters_default_reject;
 	bool ops_filters_default_reject;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* 是否为本 context 中读写 region 结果反馈状态的 scheme */
+	bool outcome_owner;
+#endif
 /* public: */
 	struct damos_quota quota;
 	struct damos_watermarks wmarks;

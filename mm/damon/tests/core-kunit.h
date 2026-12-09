@@ -1336,6 +1336,174 @@ static void damon_test_is_last_region(struct kunit *test)
 	damon_free_target(t);
 }
 
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static void damon_test_outcome_split_merge(struct kunit *test)
+{
+	struct damon_target *t;
+	struct damon_region *r, *r2;
+
+	t = damon_new_target();
+	if (!t)
+		kunit_skip(test, "target alloc fail");
+	r = damon_new_region(0, 100);
+	if (!r) {
+		damon_free_target(t);
+		kunit_skip(test, "region alloc fail");
+	}
+	KUNIT_EXPECT_EQ(test, r->outcome_pass_bp, 10000);
+	KUNIT_EXPECT_EQ(test, r->outcome_nr_obs, 0);
+	r->outcome_pass_bp = 2000;
+	r->outcome_nr_obs = 3;
+	r->outcome_zero_streak = 4;
+	r->outcome_backoff_exp = 2;
+	r->outcome_backoff_until = 500;
+	damon_add_region(r, t);
+
+	/* split：右侧完整继承 */
+	damon_split_region_at(t, r, 25);
+	r2 = damon_next_region(r);
+	KUNIT_EXPECT_EQ(test, r2->outcome_pass_bp, 2000);
+	KUNIT_EXPECT_EQ(test, r2->outcome_nr_obs, 3);
+	KUNIT_EXPECT_EQ(test, r2->outcome_zero_streak, 4);
+	KUNIT_EXPECT_EQ(test, r2->outcome_backoff_exp, 2);
+	KUNIT_EXPECT_EQ(test, r2->outcome_backoff_until, 500ul);
+
+	/* merge：pass 字节加权（I2），退避取 min（I3） */
+	r->outcome_pass_bp = 10000;
+	r->outcome_backoff_until = 0;
+	r->outcome_backoff_exp = 0;
+	r->outcome_zero_streak = 0;
+	damon_merge_two_regions(t, r, r2);
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 1u);
+	/* (10000*25 + 2000*75) / 100 = 4000 */
+	KUNIT_EXPECT_EQ(test, r->outcome_pass_bp, 4000);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_until, 0ul);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 0);
+
+	damon_free_target(t);
+}
+
+#ifdef CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM
+static void damon_test_outcome_yield_histogram(struct kunit *test)
+{
+	struct damon_ctx *c = damon_new_ctx();
+	struct damos s = {
+		.action = DAMOS_MIGRATE_HOT,
+		.outcome_owner = true,
+	};
+	struct damon_region *r;
+	unsigned long sz = 4096 * 100;
+
+	if (!c)
+		kunit_skip(test, "ctx alloc fail");
+	r = damon_new_region(0, sz);
+	if (!r) {
+		damon_destroy_ctx(c);
+		kunit_skip(test, "region alloc fail");
+	}
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), sz);
+
+	r->outcome_nr_obs = 1;
+	r->outcome_pass_bp = 0;
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s),
+			c->min_region_sz);
+
+	r->outcome_pass_bp = 2500;
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), sz / 4);
+
+	s.outcome_owner = false;
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), sz);
+
+	damon_free_region(r);
+	damon_destroy_ctx(c);
+}
+#endif /* CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM */
+
+#ifdef CONFIG_DAMON_OUTCOME_BACKOFF
+static void damon_test_outcome_update_backoff(struct kunit *test)
+{
+	struct damon_ctx *c = damon_new_ctx();
+	struct damos s = {
+		.action = DAMOS_MIGRATE_HOT,
+		.apply_interval_us = 100000,
+		.outcome_owner = true,
+	};
+	struct damon_region *r;
+	unsigned long sz = 4096 * 16, apply_sis;
+	int i;
+
+	if (!c)
+		kunit_skip(test, "ctx alloc fail");
+	r = damon_new_region(0, sz);
+	if (!r) {
+		damon_destroy_ctx(c);
+		kunit_skip(test, "region alloc fail");
+	}
+	c->attrs.sample_interval = 5000;
+	c->passed_sample_intervals = 1000;
+	apply_sis = 100000 / 5000;
+
+	/* 首次观测直接取值 */
+	damos_outcome_update(c, r, &s, sz, 0, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_pass_bp, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 1);
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c, r, &s));
+
+	/* 第二次零产出进入退避 */
+	damos_outcome_update(c, r, &s, sz, 0, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, 1);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_until,
+			1000 + (apply_sis << 1));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r, &s));
+	/* 退避中直方图有效大小为 0 */
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), 0ul);
+
+	/* R6：关闭 outcome_hist_skip_backoff 后，退避期仍参与直方图 */
+	outcome_hist_skip_backoff = false;
+	if (IS_ENABLED(CONFIG_DAMON_OUTCOME_M0_LASTZERO))
+		KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), 0ul);
+	else if (IS_ENABLED(CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM))
+		KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s),
+				max(ALIGN(mult_frac(sz, outcome_floor_bp, 10000UL),
+					c->min_region_sz), c->min_region_sz));
+	else
+		KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), sz);
+	outcome_hist_skip_backoff = true;
+
+	/* 指数有界于 max_exp */
+	for (i = 0; i < 20; i++)
+		damos_outcome_update(c, r, &s, sz, 0, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, outcome_max_exp);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_until,
+			1000 + (apply_sis << outcome_max_exp));
+
+	/* TTL 到期后可再探测 */
+	c->passed_sample_intervals = r->outcome_backoff_until;
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c, r, &s));
+
+	/* 一次成功完全复位，EWMA 向上恢复 */
+	damos_outcome_update(c, r, &s, sz, sz, sz);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_backoff_until, 0ul);
+	KUNIT_EXPECT_EQ(test, r->outcome_pass_bp, 5000);
+	for (i = 0; i < 3; i++)
+		damos_outcome_update(c, r, &s, sz, sz, sz);
+	KUNIT_EXPECT_GE(test, r->outcome_pass_bp, 9375);
+
+	/* 非 owner scheme 不读写状态 */
+	s.outcome_owner = false;
+	damos_outcome_update(c, r, &s, sz, 0, 0);
+	KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 0);
+	KUNIT_EXPECT_EQ(test, damos_outcome_hist_sz(c, r, &s), sz);
+
+	damon_free_region(r);
+	damon_destroy_ctx(c);
+}
+#endif /* CONFIG_DAMON_OUTCOME_BACKOFF */
+#endif /* CONFIG_DAMON_OUTCOME_FEEDBACK */
+
 static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_target),
 	KUNIT_CASE(damon_test_regions),
@@ -1365,6 +1533,15 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_set_filters_default_reject),
 	KUNIT_CASE(damon_test_apply_min_nr_regions),
 	KUNIT_CASE(damon_test_is_last_region),
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	KUNIT_CASE(damon_test_outcome_split_merge),
+#ifdef CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM
+	KUNIT_CASE(damon_test_outcome_yield_histogram),
+#endif
+#ifdef CONFIG_DAMON_OUTCOME_BACKOFF
+	KUNIT_CASE(damon_test_outcome_update_backoff),
+#endif
+#endif
 	{},
 };
 
