@@ -261,6 +261,7 @@ static unsigned long damon_pa_migrate(struct damon_region *r,
 	phys_addr_t addr, applied;
 	LIST_HEAD(folio_list);
 	struct folio *folio = NULL;
+	int mig_status = 0;
 
 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
 	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
@@ -282,7 +283,12 @@ put_folio:
 		addr += folio_size(folio);
 		folio_put(folio);
 	}
-	applied = damon_migrate_pages(&folio_list, s->target_nid);
+	applied = damon_migrate_pages_status(&folio_list, s->target_nid,
+			&mig_status);
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	s->last_outcome_fail_class = (mig_status == -ENOMEM) ?
+		DAMOS_OUTCOME_FAIL_ALLOC : DAMOS_OUTCOME_FAIL_NONE;
+#endif
 	cond_resched();
 	s->last_applied = folio;
 	return damon_pa_core_addr(applied * PAGE_SIZE, addr_unit);

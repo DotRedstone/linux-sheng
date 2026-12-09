@@ -300,9 +300,10 @@ bool damos_folio_filter_match(struct damos_filter *filter, struct folio *folio)
 
 static unsigned int __damon_migrate_folio_list(
 		struct list_head *migrate_folios, struct pglist_data *pgdat,
-		int target_nid)
+		int target_nid, int *status)
 {
 	unsigned int nr_succeeded = 0;
+	int rc;
 	struct migration_target_control mtc = {
 		/*
 		 * Allocate from 'node', or fail quickly and quietly.
@@ -321,16 +322,18 @@ static unsigned int __damon_migrate_folio_list(
 		return 0;
 
 	/* Migration ignores all cpuset and mempolicy settings */
-	migrate_pages(migrate_folios, alloc_migration_target, NULL,
+	rc = migrate_pages(migrate_folios, alloc_migration_target, NULL,
 		      (unsigned long)&mtc, MIGRATE_ASYNC, MR_DAMON,
 		      &nr_succeeded);
+	if (status && rc == -ENOMEM)
+		*status = -ENOMEM;
 
 	return nr_succeeded;
 }
 
 static unsigned int damon_migrate_folio_list(struct list_head *folio_list,
 						struct pglist_data *pgdat,
-						int target_nid)
+						int target_nid, int *status)
 {
 	unsigned int nr_migrated = 0;
 	struct folio *folio;
@@ -359,7 +362,7 @@ keep:
 
 	/* Migrate folios selected for migration */
 	nr_migrated += __damon_migrate_folio_list(
-			&migrate_folios, pgdat, target_nid);
+			&migrate_folios, pgdat, target_nid, status);
 	/*
 	 * Folios that could not be migrated are still in @migrate_folios.  Add
 	 * those back on @folio_list
@@ -380,12 +383,16 @@ keep:
 	return nr_migrated;
 }
 
-unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid)
+unsigned long damon_migrate_pages_status(struct list_head *folio_list,
+		int target_nid, int *status)
 {
 	int nid;
 	unsigned long nr_migrated = 0;
 	LIST_HEAD(node_folio_list);
 	unsigned int noreclaim_flag;
+
+	if (status)
+		*status = 0;
 
 	if (list_empty(folio_list))
 		return nr_migrated;
@@ -407,17 +414,22 @@ unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid)
 
 		nr_migrated += damon_migrate_folio_list(&node_folio_list,
 							   NODE_DATA(nid),
-							   target_nid);
+							   target_nid, status);
 		nid = folio_nid(lru_to_folio(folio_list));
 	} while (!list_empty(folio_list));
 
 	nr_migrated += damon_migrate_folio_list(&node_folio_list,
 						   NODE_DATA(nid),
-						   target_nid);
+						   target_nid, status);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_migrated;
+}
+
+unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid)
+{
+	return damon_migrate_pages_status(folio_list, target_nid, NULL);
 }
 
 bool damos_ops_has_filter(struct damos *s)
