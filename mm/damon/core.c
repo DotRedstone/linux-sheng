@@ -339,7 +339,7 @@ struct damon_region *damon_new_region(unsigned long start, unsigned long end)
 	region->age = 0;
 	region->last_nr_accesses = 0;
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-	for (i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++)
+	for (int i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++)
 		damon_outcome_state_init(&region->outcome[i]);
 #endif
 
@@ -1783,7 +1783,7 @@ static unsigned long damon_region_sz_limit(struct damon_ctx *ctx)
 	return sz;
 }
 
-static void damon_split_region_at(struct damon_target *t,
+static int damon_split_region_at(struct damon_target *t,
 				  struct damon_region *r, unsigned long sz_r);
 
 /*
@@ -3603,7 +3603,7 @@ static void damon_verify_split_region_at(struct damon_region *r,
  * r		the region to be split
  * sz_r		size of the first sub-region that will be made
  */
-static void damon_split_region_at(struct damon_target *t,
+static int damon_split_region_at(struct damon_target *t,
 				  struct damon_region *r, unsigned long sz_r)
 {
 	struct damon_region *new;
@@ -3611,7 +3611,7 @@ static void damon_split_region_at(struct damon_target *t,
 	damon_verify_split_region_at(r, sz_r);
 	new = damon_new_region(r->ar.start + sz_r, r->ar.end);
 	if (!new)
-		return;
+		return -ENOMEM;
 
 	r->ar.end = new->ar.start;
 
@@ -3625,6 +3625,7 @@ static void damon_split_region_at(struct damon_target *t,
 #endif
 
 	damon_insert_region(new, r, damon_next_region(r), t);
+	return 0;
 }
 
 /* Split every region in the given target into 'nr_subs' regions */
