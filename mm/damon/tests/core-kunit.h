@@ -1624,6 +1624,62 @@ static void damon_test_outcome_update_backoff(struct kunit *test)
 	damon_free_region(r);
 	damon_destroy_ctx(c);
 }
+
+static void damon_test_outcome_age_reset_mode(struct kunit *test)
+{
+	struct damon_target *t = damon_new_target();
+	struct damon_region *r = damon_new_region(0, 100);
+	unsigned int saved_mode = outcome_age_reset_mode;
+	struct {
+		unsigned int mode;
+		unsigned int last_nr;
+		unsigned int nr;
+		bool expect_reset;
+	} cases[] = {
+		{0, 18, 12, false},
+		{0, 0, 12, false},
+		{1, 18, 12, false},
+		{1, 12, 0, false},
+		{1, 0, 12, true},
+		{2, 18, 12, true},
+	};
+	int i;
+
+	if (!t || !r) {
+		if (r)
+			damon_free_region(r);
+		if (t)
+			damon_free_target(t);
+		kunit_skip(test, "target or region alloc fail");
+	}
+	damon_add_region(r, t);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		outcome_age_reset_mode = cases[i].mode;
+		r->last_nr_accesses = cases[i].last_nr;
+		r->nr_accesses = cases[i].nr;
+		r->nr_accesses_bp = cases[i].nr * 10000;
+		r->age = 5;
+		r->outcome_backoff_until = 500;
+		r->outcome_backoff_exp = 2;
+		r->outcome_zero_streak = 3;
+
+		damon_merge_regions_of(t, 2, 1000, true);
+		KUNIT_EXPECT_EQ(test, r->age, 0u);
+		if (cases[i].expect_reset) {
+			KUNIT_EXPECT_EQ(test, r->outcome_backoff_until, 0ul);
+			KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, 0u);
+			KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 0u);
+		} else {
+			KUNIT_EXPECT_EQ(test, r->outcome_backoff_until, 500ul);
+			KUNIT_EXPECT_EQ(test, r->outcome_backoff_exp, 2u);
+			KUNIT_EXPECT_EQ(test, r->outcome_zero_streak, 3u);
+		}
+	}
+
+	outcome_age_reset_mode = saved_mode;
+	damon_free_target(t);
+}
 #endif /* CONFIG_DAMON_OUTCOME_BACKOFF */
 #endif /* CONFIG_DAMON_OUTCOME_FEEDBACK */
 
@@ -1664,6 +1720,7 @@ static struct kunit_case damon_test_cases[] = {
 #endif
 #ifdef CONFIG_DAMON_OUTCOME_BACKOFF
 	KUNIT_CASE(damon_test_outcome_update_backoff),
+	KUNIT_CASE(damon_test_outcome_age_reset_mode),
 #endif
 #endif
 	{},

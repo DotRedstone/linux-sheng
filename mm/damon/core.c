@@ -2137,6 +2137,14 @@ module_param(outcome_max_exp, uint, 0600);
  */
 static bool outcome_hist_skip_backoff __read_mostly = true;
 module_param(outcome_hist_skip_backoff, bool, 0600);
+/*
+ * age == 0 时清除退避状态的策略：
+ * 0 = 关闭（仅由成功迁移、merge min 或 TTL 到期解除）；
+ * 1 = 仅冷转热（last_nr_accesses == 0 && nr_accesses > 0）时清除；
+ * 2 = 任意 age == 0 清除（0003 初始行为）。
+ */
+static unsigned int outcome_age_reset_mode __read_mostly = 1;
+module_param(outcome_age_reset_mode, uint, 0600);
 
 /* 仅迁移类 action 的 owner scheme 读写 region 状态 */
 static bool damos_outcome_owned(struct damos *s)
@@ -2913,11 +2921,18 @@ static void damon_merge_regions_of(struct damon_target *t, unsigned int thres,
 			r->age++;
 
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
-		/* 访问模式显著变化：提前结束退避 */
 		if (!r->age) {
-			r->outcome_backoff_until = 0;
-			r->outcome_zero_streak = 0;
-			r->outcome_backoff_exp = 0;
+			unsigned int mode =
+				READ_ONCE(outcome_age_reset_mode);
+			bool reset = mode >= 2 ||
+				(mode == 1 && !r->last_nr_accesses &&
+				 r->nr_accesses > 0);
+
+			if (reset) {
+				r->outcome_backoff_until = 0;
+				r->outcome_zero_streak = 0;
+				r->outcome_backoff_exp = 0;
+			}
 		}
 #endif
 
