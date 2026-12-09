@@ -3307,6 +3307,9 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 	struct damon_region *r;
 	unsigned long cumulated_sz, cached_esz;
 	unsigned int score, max_score = 0;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	unsigned long raw_nonzero_sz = 0;
+#endif
 
 	if (!damos_quota_is_set(quota))
 		return;
@@ -3349,6 +3352,10 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 			if (damos_core_filter_out(c, t, r, s))
 				continue;
 			score = c->ops.get_scheme_score(c, r, s);
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+			if (score)
+				raw_nonzero_sz += damon_sz_region(r);
+#endif
 			c->regions_score_histogram[score] +=
 				damos_outcome_hist_sz(c, r, s);
 			if (score > max_score)
@@ -3362,6 +3369,12 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 		if (cumulated_sz >= quota->esz || !score)
 			break;
 	}
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	/* 原始非零分容量足够时，结果降权不应放行零分区域。 */
+	if (damos_outcome_owned(s) && !score && raw_nonzero_sz &&
+			raw_nonzero_sz >= quota->esz)
+		score = 1;
+#endif
 	quota->min_score = score;
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
 	if (damos_outcome_owned(s) && trace_damos_outcome_quota_enabled()) {
