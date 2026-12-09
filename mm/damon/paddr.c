@@ -153,6 +153,9 @@ static unsigned long damon_pa_pageout(struct damon_region *r,
 		unsigned long *sz_filter_passed)
 {
 	phys_addr_t addr, applied;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	unsigned long queued_anon_pages = 0;
+#endif
 	LIST_HEAD(folio_list);
 	bool install_young_filter = true;
 	struct damos_filter *filter;
@@ -190,10 +193,15 @@ static unsigned long damon_pa_pageout(struct damon_region *r,
 		folio_test_clear_young(folio);
 		if (!folio_isolate_lru(folio))
 			goto put_folio;
-		if (folio_test_unevictable(folio))
+		if (folio_test_unevictable(folio)) {
 			folio_putback_lru(folio);
-		else
+		} else {
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+			if (folio_test_anon(folio))
+				queued_anon_pages += folio_nr_pages(folio);
+#endif
 			list_add(&folio->lru, &folio_list);
+		}
 put_folio:
 		addr += folio_size(folio);
 		folio_put(folio);
@@ -201,6 +209,14 @@ put_folio:
 	if (install_young_filter)
 		damos_destroy_filter(filter);
 	applied = reclaim_pages(&folio_list);
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	if (queued_anon_pages && applied < queued_anon_pages &&
+			READ_ONCE(total_swap_pages) > 0 &&
+			get_nr_swap_pages() <= 0)
+		s->last_outcome_fail_class = DAMOS_OUTCOME_FAIL_ALLOC;
+	else
+		s->last_outcome_fail_class = DAMOS_OUTCOME_FAIL_NONE;
+#endif
 	cond_resched();
 	s->last_applied = folio;
 	return damon_pa_core_addr(applied * PAGE_SIZE, addr_unit);

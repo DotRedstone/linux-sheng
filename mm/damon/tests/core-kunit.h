@@ -1792,7 +1792,7 @@ static void damon_test_outcome_multi_scheme_slots(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s_hot->outcome_slot, 0);
 	KUNIT_EXPECT_EQ(test, s_cold->outcome_slot, 1);
 	KUNIT_EXPECT_EQ(test, s_off->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
-	KUNIT_EXPECT_FALSE(test, damos_outcome_owned(s_off));
+	KUNIT_EXPECT_FALSE(test, damos_outcome_owned(c, s_off));
 
 	/* 槽位上限与超出退化为 SLOT_NONE */
 	for (i = 0; i < 3; i++) {
@@ -1932,6 +1932,236 @@ static void damon_test_outcome_typed_failure(struct kunit *test)
 	damon_free_region(r);
 	damon_destroy_ctx(c);
 }
+
+static void damon_test_outcome_paddr_actions(struct kunit *test)
+{
+	struct damon_ctx *c_pa = damon_new_ctx();
+	struct damon_ctx *c_va = damon_new_ctx();
+	struct damon_ctx *dst = damon_new_ctx();
+	struct damon_target *t = damon_new_target();
+	struct damon_region *r = damon_new_region(0, SZ_1M);
+	struct damos_access_pattern pat = {
+		.min_sz_region = 0,
+		.max_sz_region = ULONG_MAX,
+		.min_nr_accesses = 0,
+		.max_nr_accesses = UINT_MAX,
+		.min_age_region = 0,
+		.max_age_region = UINT_MAX,
+	};
+	struct damos_quota q_on = { .sz = SZ_4M };
+	struct damos_watermarks w = {};
+	struct damos *s_po, *s_prio, *s_deprio, *s_stat;
+	struct damos *va_po, *va_prio, *va_deprio;
+	unsigned int saved_mode = outcome_age_reset_mode;
+
+	if (!c_pa || !c_va || !dst || !t || !r) {
+		if (r)
+			damon_free_region(r);
+		if (t)
+			damon_free_target(t);
+		if (dst)
+			damon_destroy_ctx(dst);
+		if (c_va)
+			damon_destroy_ctx(c_va);
+		if (c_pa)
+			damon_destroy_ctx(c_pa);
+		kunit_skip(test, "alloc fail");
+	}
+	damon_add_region(r, t);
+	damon_add_target(c_pa, t);
+	c_pa->ops.id = DAMON_OPS_PADDR;
+	c_pa->attrs.sample_interval = 5000;
+	c_pa->passed_sample_intervals = 1000;
+	c_va->ops.id = DAMON_OPS_VADDR;
+
+	s_po = damon_new_scheme(&pat, DAMOS_PAGEOUT, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	s_prio = damon_new_scheme(&pat, DAMOS_LRU_PRIO, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	s_deprio = damon_new_scheme(&pat, DAMOS_LRU_DEPRIO, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	s_stat = damon_new_scheme(&pat, DAMOS_STAT, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, s_po);
+	KUNIT_ASSERT_NOT_NULL(test, s_prio);
+	KUNIT_ASSERT_NOT_NULL(test, s_deprio);
+	KUNIT_ASSERT_NOT_NULL(test, s_stat);
+	damon_add_scheme(c_pa, s_po);
+	damon_add_scheme(c_pa, s_prio);
+	damon_add_scheme(c_pa, s_deprio);
+	damon_add_scheme(c_pa, s_stat);
+
+	/* PADDR 下 PAGEOUT/LRU_PRIO/LRU_DEPRIO 各获独立槽位，STAT 不占位 */
+	KUNIT_EXPECT_EQ(test, s_po->outcome_slot, 0);
+	KUNIT_EXPECT_EQ(test, s_prio->outcome_slot, 1);
+	KUNIT_EXPECT_EQ(test, s_deprio->outcome_slot, 2);
+	KUNIT_EXPECT_EQ(test, s_stat->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+	KUNIT_EXPECT_TRUE(test, damos_outcome_owned(c_pa, s_po));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_owned(c_pa, s_prio));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_owned(c_pa, s_deprio));
+	KUNIT_EXPECT_FALSE(test, damos_outcome_owned(c_pa, s_stat));
+
+	/* VADDR 下仅迁移动作合格，PAGEOUT 与 LRU 均保持 SLOT_NONE */
+	va_po = damon_new_scheme(&pat, DAMOS_PAGEOUT, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	va_prio = damon_new_scheme(&pat, DAMOS_LRU_PRIO, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	va_deprio = damon_new_scheme(&pat, DAMOS_LRU_DEPRIO, 100000, &q_on, &w,
+			NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, va_po);
+	KUNIT_ASSERT_NOT_NULL(test, va_prio);
+	KUNIT_ASSERT_NOT_NULL(test, va_deprio);
+	damon_add_scheme(c_va, va_po);
+	damon_add_scheme(c_va, va_prio);
+	damon_add_scheme(c_va, va_deprio);
+	KUNIT_EXPECT_EQ(test, va_po->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+	KUNIT_EXPECT_EQ(test, va_prio->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+	KUNIT_EXPECT_EQ(test, va_deprio->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+	KUNIT_EXPECT_FALSE(test, damos_outcome_owned(c_va, va_po));
+
+	/* PAGEOUT / LRU_DEPRIO 置 COLD 标记（热转冷重置），LRU_PRIO 置热端（冷转热重置） */
+	damos_outcome_update(c_pa, r, s_po, SZ_1M, 0, 0);
+	damos_outcome_update(c_pa, r, s_po, SZ_1M, 0, 0);
+	damos_outcome_update(c_pa, r, s_prio, SZ_1M, 0, 0);
+	damos_outcome_update(c_pa, r, s_prio, SZ_1M, 0, 0);
+	damos_outcome_update(c_pa, r, s_deprio, SZ_1M, 0, 0);
+	damos_outcome_update(c_pa, r, s_deprio, SZ_1M, 0, 0);
+	KUNIT_EXPECT_TRUE(test, !!(r->outcome[0].flags & DAMOS_OUTCOME_F_COLD));
+	KUNIT_EXPECT_FALSE(test, !!(r->outcome[1].flags & DAMOS_OUTCOME_F_COLD));
+	KUNIT_EXPECT_TRUE(test, !!(r->outcome[2].flags & DAMOS_OUTCOME_F_COLD));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_po));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_prio));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_deprio));
+
+	outcome_age_reset_mode = 1;
+	r->last_nr_accesses = 0;
+	r->nr_accesses = 10;
+	r->nr_accesses_bp = 100000;
+	r->age = 3;
+	damon_merge_regions_of(t, 2, SZ_4M, true);
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_prio));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_po));
+	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_deprio));
+
+	r->last_nr_accesses = 10;
+	r->nr_accesses = 0;
+	r->nr_accesses_bp = 0;
+	r->age = 3;
+	damon_merge_regions_of(t, 2, SZ_4M, true);
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_po));
+	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_deprio));
+
+	/* 整 ctx 提交把 PADDR + PAGEOUT 同步给新建 VADDR dst 时也应分配槽位 */
+	KUNIT_EXPECT_EQ(test, dst->ops.id, DAMON_OPS_VADDR);
+	KUNIT_EXPECT_EQ(test, damon_commit_ctx(dst, c_pa), 0);
+	KUNIT_EXPECT_EQ(test, dst->ops.id, DAMON_OPS_PADDR);
+	KUNIT_EXPECT_EQ(test, damon_nth_scheme(0, dst)->outcome_slot, 0);
+	KUNIT_EXPECT_EQ(test, damon_nth_scheme(1, dst)->outcome_slot, 1);
+	KUNIT_EXPECT_EQ(test, damon_nth_scheme(2, dst)->outcome_slot, 2);
+	KUNIT_EXPECT_EQ(test, damon_nth_scheme(3, dst)->outcome_slot,
+			DAMOS_OUTCOME_SLOT_NONE);
+
+	/* 2-pass 槽分配与策略变更历史重置验证 */
+	{
+		struct damon_ctx *src2 = damon_new_ctx();
+		struct damon_ctx *dst2 = damon_new_ctx();
+		struct damon_target *t2 = damon_new_target();
+		struct damon_region *r2 = damon_new_region(0, SZ_1M);
+		struct damos_quota q_off = { .sz = SZ_4M, .outcome_disable = true };
+		struct damos_filter *f0, *f1;
+		unsigned int dst_nodes[] = { 1 };
+		unsigned int dst_weights[] = { 100 };
+		struct damos *d_s0, *d_s1, *d_s2, *d_s3, *d_s4;
+		struct damos *u_s0, *u_s1, *u_s2, *u_s3, *u_s4;
+
+		KUNIT_ASSERT_NOT_NULL(test, src2);
+		KUNIT_ASSERT_NOT_NULL(test, dst2);
+		KUNIT_ASSERT_NOT_NULL(test, t2);
+		KUNIT_ASSERT_NOT_NULL(test, r2);
+		damon_add_region(r2, t2);
+		damon_add_target(dst2, t2);
+		dst2->ops.id = DAMON_OPS_PADDR;
+		src2->ops.id = DAMON_OPS_PADDR;
+
+		/* scheme 0 初始禁用，scheme 1..4 占满全部 4 个槽位 */
+		d_s0 = damon_new_scheme(&pat, DAMOS_PAGEOUT, 100000, &q_off, &w,
+				NUMA_NO_NODE);
+		d_s1 = damon_new_scheme(&pat, DAMOS_MIGRATE_HOT, 100000, &q_on, &w, 0);
+		d_s2 = damon_new_scheme(&pat, DAMOS_MIGRATE_COLD, 100000, &q_on, &w, 1);
+		d_s3 = damon_new_scheme(&pat, DAMOS_LRU_PRIO, 100000, &q_on, &w,
+				NUMA_NO_NODE);
+		d_s4 = damon_new_scheme(&pat, DAMOS_LRU_DEPRIO, 100000, &q_on, &w,
+				NUMA_NO_NODE);
+		KUNIT_ASSERT_NOT_NULL(test, d_s0);
+		KUNIT_ASSERT_NOT_NULL(test, d_s1);
+		KUNIT_ASSERT_NOT_NULL(test, d_s2);
+		KUNIT_ASSERT_NOT_NULL(test, d_s3);
+		KUNIT_ASSERT_NOT_NULL(test, d_s4);
+		damon_add_scheme(dst2, d_s0);
+		damon_add_scheme(dst2, d_s1);
+		damon_add_scheme(dst2, d_s2);
+		damon_add_scheme(dst2, d_s3);
+		damon_add_scheme(dst2, d_s4);
+		KUNIT_EXPECT_EQ(test, d_s0->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+		KUNIT_EXPECT_EQ(test, d_s4->outcome_slot, 3);
+
+		f0 = damos_new_filter(DAMOS_FILTER_TYPE_ANON, true, true);
+		KUNIT_ASSERT_NOT_NULL(test, f0);
+		damos_add_filter(d_s1, f0);
+		damos_outcome_update(dst2, r2, d_s1, SZ_1M, SZ_1M, SZ_1M);
+		damos_outcome_update(dst2, r2, d_s2, SZ_1M, SZ_1M, SZ_1M);
+		damos_outcome_update(dst2, r2, d_s3, SZ_1M, SZ_1M, SZ_1M);
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s1->outcome_slot].nr_obs, 1);
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s2->outcome_slot].nr_obs, 1);
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s3->outcome_slot].nr_obs, 1);
+
+		/* 同轮 commit：启用 s0、改 s1 ops_filter、改 s2 dests、仅改 s3 quota、禁用 s4 */
+		u_s0 = damon_new_scheme(&pat, DAMOS_PAGEOUT, 100000, &q_on, &w,
+				NUMA_NO_NODE);
+		u_s1 = damon_new_scheme(&pat, DAMOS_MIGRATE_HOT, 100000, &q_on, &w, 0);
+		u_s2 = damon_new_scheme(&pat, DAMOS_MIGRATE_COLD, 100000, &q_on, &w, 1);
+		u_s3 = damon_new_scheme(&pat, DAMOS_LRU_PRIO, 100000,
+				&(struct damos_quota){ .sz = SZ_8M }, &w,
+				NUMA_NO_NODE);
+		u_s4 = damon_new_scheme(&pat, DAMOS_LRU_DEPRIO, 100000, &q_off, &w,
+				NUMA_NO_NODE);
+		KUNIT_ASSERT_NOT_NULL(test, u_s0);
+		KUNIT_ASSERT_NOT_NULL(test, u_s1);
+		KUNIT_ASSERT_NOT_NULL(test, u_s2);
+		KUNIT_ASSERT_NOT_NULL(test, u_s3);
+		KUNIT_ASSERT_NOT_NULL(test, u_s4);
+
+		f1 = damos_new_filter(DAMOS_FILTER_TYPE_MEMCG, true, false);
+		KUNIT_ASSERT_NOT_NULL(test, f1);
+		f1->memcg_id = 42;
+		damos_add_filter(u_s1, f1);
+		KUNIT_ASSERT_EQ(test,
+				damos_test_help_dests_setup(&u_s2->migrate_dests,
+					dst_nodes, dst_weights, 1), 0);
+		damon_add_scheme(src2, u_s0);
+		damon_add_scheme(src2, u_s1);
+		damon_add_scheme(src2, u_s2);
+		damon_add_scheme(src2, u_s3);
+		damon_add_scheme(src2, u_s4);
+
+		KUNIT_EXPECT_EQ(test, damon_commit_ctx(dst2, src2), 0);
+		/* s4 释放的 slot 3 必须在同一次 commit 中立刻复用给 s0 */
+		KUNIT_EXPECT_EQ(test, d_s4->outcome_slot, DAMOS_OUTCOME_SLOT_NONE);
+		KUNIT_EXPECT_EQ(test, d_s0->outcome_slot, 3);
+		/* 过滤器和迁移目标变更重置历史，仅改 quota 保留历史 */
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s1->outcome_slot].nr_obs, 0);
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s2->outcome_slot].nr_obs, 0);
+		KUNIT_EXPECT_EQ(test, r2->outcome[d_s3->outcome_slot].nr_obs, 1);
+
+		damon_destroy_ctx(src2);
+		damon_destroy_ctx(dst2);
+	}
+
+	outcome_age_reset_mode = saved_mode;
+	damon_destroy_ctx(dst);
+	damon_destroy_ctx(c_va);
+	damon_destroy_ctx(c_pa);
+}
 #endif /* CONFIG_DAMON_OUTCOME_BACKOFF */
 #endif /* CONFIG_DAMON_OUTCOME_FEEDBACK */
 
@@ -1976,6 +2206,7 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_outcome_age_reset_mode),
 	KUNIT_CASE(damon_test_outcome_multi_scheme_slots),
 	KUNIT_CASE(damon_test_outcome_typed_failure),
+	KUNIT_CASE(damon_test_outcome_paddr_actions),
 #endif
 #endif
 	{},
