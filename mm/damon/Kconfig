@@ -39,11 +39,13 @@ config DAMON_OUTCOME_FEEDBACK
 	bool "Track per-region DAMOS action outcomes (EXPERIMENTAL)"
 	depends on DAMON
 	help
-	  Record per-scheme smoothed ops-filter pass ratios and zero-yield streaks
-	  for each DAMON region from the outcome of DAMOS migration actions and
-	  physical-address (paddr) pageout/LRU actions.  Split regions inherit
-	  the state; merged regions use a size-weighted pass ratio and the
-	  smaller backoff.  This alone does not change DAMOS behavior.
+	  Record per-scheme smoothed ops-filter pass ratios, failure classes, and
+	  zero-yield streaks for each DAMON region from the outcome of DAMOS
+	  migration actions and physical-address (paddr) pageout/LRU actions.
+	  Split regions inherit the state and retain a one-cycle merge-hold guard
+	  on mixed-region splits until sub-regions are independently evaluated.
+	  Outcome-guided merge isolation and mixed-region splitting are controlled
+	  by the outcome_spatial_mode parameter (default 2; set 0 to disable).
 
 	  This option exists for a controlled research ablation and should normally
 	  remain disabled.

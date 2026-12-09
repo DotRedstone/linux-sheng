@@ -2022,7 +2022,7 @@ static void damon_test_outcome_age_reset_mode(struct kunit *test)
 		r->outcome[0].backoff_exp = 2;
 		r->outcome[0].zero_streak = 3;
 
-		damon_merge_regions_of(t, 2, 1000, true);
+		damon_merge_regions_of(t, 2, 1000, NULL, true);
 		KUNIT_EXPECT_EQ(test, r->age, 0u);
 		if (cases[i].expect_reset) {
 			KUNIT_EXPECT_EQ(test, r->outcome[0].backoff_until, 0ul);
@@ -2123,7 +2123,7 @@ static void damon_test_outcome_multi_scheme_slots(struct kunit *test)
 	r->nr_accesses = 12;
 	r->nr_accesses_bp = 120000;
 	r->age = 5;
-	damon_merge_regions_of(t, 2, SZ_4M, true);
+	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c, r, s_hot));
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r, s_cold));
 
@@ -2135,7 +2135,7 @@ static void damon_test_outcome_multi_scheme_slots(struct kunit *test)
 	r->nr_accesses = 0;
 	r->nr_accesses_bp = 0;
 	r->age = 5;
-	damon_merge_regions_of(t, 2, SZ_4M, true);
+	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r, s_hot));
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c, r, s_cold));
 
@@ -2334,7 +2334,7 @@ static void damon_test_outcome_paddr_actions(struct kunit *test)
 	r->nr_accesses = 10;
 	r->nr_accesses_bp = 100000;
 	r->age = 3;
-	damon_merge_regions_of(t, 2, SZ_4M, true);
+	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_prio));
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_po));
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c_pa, r, s_deprio));
@@ -2343,7 +2343,7 @@ static void damon_test_outcome_paddr_actions(struct kunit *test)
 	r->nr_accesses = 0;
 	r->nr_accesses_bp = 0;
 	r->age = 3;
-	damon_merge_regions_of(t, 2, SZ_4M, true);
+	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_po));
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_deprio));
 
@@ -2458,6 +2458,239 @@ static void damon_test_outcome_paddr_actions(struct kunit *test)
 	damon_destroy_ctx(c_va);
 	damon_destroy_ctx(c_pa);
 }
+
+static void damon_test_outcome_spatial_refinement(struct kunit *test)
+{
+	struct damon_ctx *c = damon_new_ctx();
+	struct damon_target *t = damon_new_target();
+	struct damon_region *r0, *r1, *r2, *r3;
+	struct damos s = {
+		.action = DAMOS_MIGRATE_HOT,
+		.apply_interval_us = 100000,
+		.outcome_slot = 0,
+	};
+	unsigned int saved_spatial = outcome_spatial_mode;
+	unsigned int saved_diff = outcome_merge_diff_bp;
+	unsigned long saved_split_min = outcome_split_min_sz;
+	unsigned int saved_split_max = outcome_split_max_per_aggr;
+	unsigned int saved_thresh = outcome_streak_thresh;
+	int i;
+
+	if (!c || !t) {
+		if (t)
+			damon_free_target(t);
+		if (c)
+			damon_destroy_ctx(c);
+		kunit_skip(test, "alloc fail");
+	}
+	damon_add_target(c, t);
+	c->attrs.sample_interval = 5000;
+	c->attrs.aggr_interval = 100000;
+	c->attrs.max_nr_regions = 6;
+	c->passed_sample_intervals = 1000;
+	outcome_spatial_mode = 2;
+	outcome_merge_diff_bp = 2500;
+	outcome_split_min_sz = SZ_256K;
+	outcome_split_max_per_aggr = 16;
+	outcome_streak_thresh = 2;
+
+	r0 = damon_new_region(0, SZ_2M);
+	r1 = damon_new_region(SZ_2M, SZ_4M);
+	r2 = damon_new_region(SZ_4M, SZ_4M + SZ_2M);
+	r3 = damon_new_region(SZ_4M + SZ_2M, SZ_8M);
+	if (!r0 || !r1 || !r2 || !r3) {
+		if (r0)
+			damon_free_region(r0);
+		if (r1)
+			damon_free_region(r1);
+		if (r2)
+			damon_free_region(r2);
+		if (r3)
+			damon_free_region(r3);
+		damon_destroy_ctx(c);
+		kunit_skip(test, "region alloc fail");
+	}
+	damon_add_region(r0, t);
+	damon_add_region(r1, t);
+	damon_add_region(r2, t);
+	damon_add_region(r3, t);
+
+	/* 1. F_MIXED 置位/清除与 ALLOC / ISOLATE 免疫及 pass_bp 衰减 */
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_1M, SZ_1M);
+	KUNIT_EXPECT_TRUE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_2M, SZ_2M);
+	KUNIT_EXPECT_FALSE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	s.last_outcome_fail_class = DAMOS_OUTCOME_FAIL_ALLOC;
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_2M, 0);
+	KUNIT_EXPECT_FALSE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	s.last_outcome_fail_class = DAMOS_OUTCOME_FAIL_NONE;
+	memset(&r0->outcome[0], 0, sizeof(r0->outcome[0]));
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_1M, 0);
+	KUNIT_EXPECT_EQ(test, r0->outcome[0].pass_bp, 0);
+	KUNIT_EXPECT_FALSE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	memset(&r0->outcome[0], 0, sizeof(r0->outcome[0]));
+	/* 边缘极低(5%)或近纯目标(95%)噪点不得触发 F_MIXED 过分裂 */
+	damos_outcome_update(c, r0, &s, SZ_2M, 100 * SZ_1K, 100 * SZ_1K);
+	KUNIT_EXPECT_FALSE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	memset(&r0->outcome[0], 0, sizeof(r0->outcome[0]));
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_2M - 100 * SZ_1K,
+			SZ_2M - 100 * SZ_1K);
+	KUNIT_EXPECT_FALSE(test, !!(r0->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	memset(&r0->outcome[0], 0, sizeof(r0->outcome[0]));
+
+	/* 2. M3a 合并隔离：r0 纯目标(10000)、r1 混合(5000, MIXED)、r2/r3 纯诱饵退避(0) */
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_2M, SZ_2M);
+	damos_outcome_update(c, r1, &s, SZ_2M, SZ_1M, SZ_1M);
+	for (i = 0; i < 2; i++) {
+		damos_outcome_update(c, r2, &s, SZ_2M, 0, 0);
+		damos_outcome_update(c, r3, &s, SZ_2M, 0, 0);
+	}
+	KUNIT_EXPECT_FALSE(test, damon_outcome_merge_compatible(c, r0, r1));
+	KUNIT_EXPECT_FALSE(test, damon_outcome_merge_compatible(c, r1, r2));
+	KUNIT_EXPECT_TRUE(test, damon_outcome_merge_compatible(c, r2, r3));
+
+	/* 同质诱饵 r2/r3 合并，异质边界 r0/r1 与 r1/r2 保留 */
+	kdamond_merge_regions(c, 2, SZ_16M);
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 3u);
+	KUNIT_EXPECT_EQ(test, damon_sz_region(r2), SZ_4M);
+
+	/* 超过 max_nr_regions 时后续循环关闭 outcome 隔离以保证收敛 */
+	c->attrs.max_nr_regions = 1;
+	kdamond_merge_regions(c, 2, SZ_16M);
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 1u);
+
+	/* 重建 r0(纯目标)/r1(2M MIXED)/r2(4M MIXED) 测试 M3b 定向二分与上限约束 */
+	damon_destroy_region(r0, t);
+	r0 = damon_new_region(0, SZ_2M);
+	r1 = damon_new_region(SZ_2M, SZ_4M);
+	r2 = damon_new_region(SZ_4M, SZ_4M + SZ_256K);
+	KUNIT_ASSERT_NOT_NULL(test, r0);
+	KUNIT_ASSERT_NOT_NULL(test, r1);
+	KUNIT_ASSERT_NOT_NULL(test, r2);
+	damon_add_region(r0, t);
+	damon_add_region(r1, t);
+	damon_add_region(r2, t);
+	damos_outcome_update(c, r0, &s, SZ_2M, SZ_2M, SZ_2M);
+	damos_outcome_update(c, r1, &s, SZ_2M, SZ_1M, SZ_1M);
+	damos_outcome_update(c, r2, &s, SZ_256K, SZ_128K, SZ_128K);
+
+	/* 当前 nr_regions=3，设 max_nr_regions=4 (> max/2，常规 split 不触发，但 M3b 应二分 r1 而不越过 min_split 或 max_nr_regions) */
+	c->attrs.max_nr_regions = 4;
+	kdamond_split_regions(c);
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 4u);
+	KUNIT_EXPECT_EQ(test, damon_sz_region(r1), SZ_1M);
+	KUNIT_EXPECT_FALSE(test, !!(r1->outcome[0].flags & DAMOS_OUTCOME_F_MIXED));
+	{
+		struct damon_region *r1_right = damon_next_region(r1);
+		struct damos_outcome_state saved_r2 = r2->outcome[0];
+
+		KUNIT_EXPECT_FALSE(test, !!(r1_right->outcome[0].flags &
+					DAMOS_OUTCOME_F_MIXED));
+		KUNIT_EXPECT_TRUE(test, !!(r1->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+		KUNIT_EXPECT_TRUE(test, !!(r1_right->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+		KUNIT_EXPECT_FALSE(test, damon_outcome_merge_compatible(c,
+					r1, r1_right));
+
+		/* 分裂子区间也不应与未观测邻区（nr_obs == 0）直接合并 */
+		memset(&r2->outcome[0], 0, sizeof(r2->outcome[0]));
+		KUNIT_EXPECT_FALSE(test, damon_outcome_merge_compatible(c,
+					r1_right, r2));
+		r2->outcome[0] = saved_r2;
+
+		/* r2=256K < 2 * 256K，即使再次分裂也不应拆碎至 min_split 以下 */
+		c->attrs.max_nr_regions = 8;
+		kdamond_outcome_split_mixed(c);
+		KUNIT_EXPECT_EQ(test, damon_sz_region(r2), SZ_256K);
+
+		/* 模拟 apply==aggr 下轮先 merge 再 apply：SPLIT_HOLD 必须阻止提前撤销分裂 */
+		kdamond_merge_regions(c, 2, SZ_16M);
+		KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 4u);
+		KUNIT_EXPECT_EQ(test, damon_sz_region(r1), SZ_1M);
+		KUNIT_EXPECT_EQ(test, damon_sz_region(r1_right), SZ_1M);
+
+		/* 两侧均获得独立 apply 观测后清除 SPLIT_HOLD；纯左并回 r0，纯右由 M3a 隔离 */
+		damos_outcome_update(c, r1, &s, SZ_1M, SZ_1M, SZ_1M);
+		damos_outcome_update(c, r1_right, &s, SZ_1M, 0, 0);
+		KUNIT_EXPECT_FALSE(test, !!(r1->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+		KUNIT_EXPECT_FALSE(test, !!(r1_right->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+		kdamond_merge_regions(c, 2, SZ_16M);
+		KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 3u);
+		KUNIT_EXPECT_EQ(test, damon_sz_region(r0), SZ_3M);
+
+		/* spatial_mode=0 回退兼容性（即使 SPLIT_HOLD 存在亦退回兼容） */
+		outcome_spatial_mode = 0;
+		KUNIT_EXPECT_TRUE(test, damon_outcome_merge_compatible(c,
+					r0, r1_right));
+		outcome_spatial_mode = 2;
+
+		/* age=0 变化同样释放 SPLIT_HOLD */
+		r1_right->outcome[0].flags |= DAMOS_OUTCOME_F_SPLIT_HOLD;
+		r1_right->last_nr_accesses = 0;
+		r1_right->nr_accesses = 10;
+		kdamond_merge_regions(c, 2, SZ_16M);
+		KUNIT_EXPECT_FALSE(test, !!(r1_right->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+
+		/* max_nr_regions 超限时关闭 outcome 隔离以保证收敛，同时清理合并残余 SPLIT_HOLD */
+		r0->outcome[0].flags |= DAMOS_OUTCOME_F_SPLIT_HOLD;
+		c->attrs.max_nr_regions = 1;
+		kdamond_merge_regions(c, 2, SZ_16M);
+		KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 1u);
+		KUNIT_EXPECT_FALSE(test, !!(damon_first_region(t)->outcome[0].flags &
+					DAMOS_OUTCOME_F_SPLIT_HOLD));
+	}
+
+	/* 纯大区与小 MIXED 条带合并不得传染 F_MIXED；未观测区合并须清除 F_MIXED */
+	{
+		struct damon_region *lp = damon_new_region(0, 32 * SZ_1M);
+		struct damon_region *sm = damon_new_region(32 * SZ_1M,
+				32 * SZ_1M + SZ_256K);
+		u16 tmp_bp = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, lp);
+		KUNIT_ASSERT_NOT_NULL(test, sm);
+		lp->outcome[0].nr_obs = 1;
+		lp->outcome[0].pass_bp = 10000;
+		lp->outcome[0].flags = 0;
+		sm->outcome[0].nr_obs = 1;
+		sm->outcome[0].pass_bp = 5000;
+		sm->outcome[0].flags = DAMOS_OUTCOME_F_MIXED;
+		damon_merge_outcome_state(lp, sm);
+		KUNIT_EXPECT_GT(test, (unsigned int)lp->outcome[0].pass_bp,
+				8500u);
+		KUNIT_EXPECT_FALSE(test, !!(lp->outcome[0].flags &
+					DAMOS_OUTCOME_F_MIXED));
+		KUNIT_EXPECT_EQ(test, damon_outcome_mixed_slot(lp, &tmp_bp),
+				-1);
+
+		/* 未观测区(nr_obs=0)合并 MIXED 区同样清除 F_MIXED */
+		lp->outcome[0].nr_obs = 0;
+		lp->outcome[0].pass_bp = 10000;
+		lp->outcome[0].flags = 0;
+		sm->outcome[0].nr_obs = 1;
+		sm->outcome[0].pass_bp = 5000;
+		sm->outcome[0].flags = DAMOS_OUTCOME_F_MIXED;
+		damon_merge_outcome_state(lp, sm);
+		KUNIT_EXPECT_EQ(test, lp->outcome[0].nr_obs, 0);
+		KUNIT_EXPECT_FALSE(test, !!(lp->outcome[0].flags &
+					DAMOS_OUTCOME_F_MIXED));
+		KUNIT_EXPECT_EQ(test, damon_outcome_mixed_slot(lp, &tmp_bp),
+				-1);
+		damon_free_region(lp);
+		damon_free_region(sm);
+	}
+
+	outcome_spatial_mode = saved_spatial;
+	outcome_merge_diff_bp = saved_diff;
+	outcome_split_min_sz = saved_split_min;
+	outcome_split_max_per_aggr = saved_split_max;
+	outcome_streak_thresh = saved_thresh;
+	damon_destroy_ctx(c);
+}
 #endif /* CONFIG_DAMON_OUTCOME_BACKOFF */
 #endif /* CONFIG_DAMON_OUTCOME_FEEDBACK */
 
@@ -2506,6 +2739,7 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_outcome_multi_scheme_slots),
 	KUNIT_CASE(damon_test_outcome_typed_failure),
 	KUNIT_CASE(damon_test_outcome_paddr_actions),
+	KUNIT_CASE(damon_test_outcome_spatial_refinement),
 #endif
 #endif
 	{},

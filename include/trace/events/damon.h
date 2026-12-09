@@ -310,6 +310,34 @@ TRACE_EVENT(damos_outcome_quota,
 		  __entry->nr_backed_off, __entry->slot)
 );
 
+TRACE_EVENT(damos_outcome_split,
+
+	TP_PROTO(unsigned long start, unsigned long mid, unsigned long end,
+		 unsigned int pass_bp, unsigned int slot),
+
+	TP_ARGS(start, mid, end, pass_bp, slot),
+
+	TP_STRUCT__entry(
+		__field(unsigned long, start)
+		__field(unsigned long, mid)
+		__field(unsigned long, end)
+		__field(unsigned int, pass_bp)
+		__field(unsigned int, slot)
+	),
+
+	TP_fast_assign(
+		__entry->start = start;
+		__entry->mid = mid;
+		__entry->end = end;
+		__entry->pass_bp = pass_bp;
+		__entry->slot = slot;
+	),
+
+	TP_printk("%lu-%lu-%lu pass_bp=%u slot=%u",
+		  __entry->start, __entry->mid, __entry->end,
+		  __entry->pass_bp, __entry->slot)
+);
+
 #endif /* _TRACE_DAMON_H */
 
 /* This part must be outside protection */

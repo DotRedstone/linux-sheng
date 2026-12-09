@@ -356,6 +356,8 @@ static void damon_verify_new_region(unsigned long start, unsigned long end)
  * Returns the pointer to the new struct if success, or NULL otherwise
  */
 #ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+#define DAMOS_OUTCOME_MIX_MIN_BP 1500U
+
 static void damon_outcome_state_init(struct damos_outcome_state *st)
 {
 	st->backoff_until = 0;
@@ -442,6 +444,7 @@ static void damon_merge_outcome_state(struct damon_region *l,
 		struct damos_outcome_state *sr = &r->outcome[i];
 		unsigned long pl = sl->nr_obs ? sl->pass_bp : 10000;
 		unsigned long pr = sr->nr_obs ? sr->pass_bp : 10000;
+		u8 merged_flags = sl->flags | sr->flags;
 
 		sl->pass_bp = (u16)div64_u64((u64)pl * sz_l +
 				(u64)pr * sz_r, sz_l + sz_r);
@@ -449,12 +452,72 @@ static void damon_merge_outcome_state(struct damon_region *l,
 		sl->zero_streak = min(sl->zero_streak, sr->zero_streak);
 		sl->backoff_exp = min(sl->backoff_exp, sr->backoff_exp);
 		sl->backoff_until = min(sl->backoff_until, sr->backoff_until);
-		sl->flags |= sr->flags;
+		sl->flags = merged_flags &
+			~(DAMOS_OUTCOME_F_SPLIT_HOLD | DAMOS_OUTCOME_F_MIXED);
+		if (sl->nr_obs && (merged_flags & DAMOS_OUTCOME_F_MIXED) &&
+				sl->pass_bp >= DAMOS_OUTCOME_MIX_MIN_BP &&
+				sl->pass_bp <= 10000 - DAMOS_OUTCOME_MIX_MIN_BP)
+			sl->flags |= DAMOS_OUTCOME_F_MIXED;
 	}
+}
+
+/* M3 空间细化参数（先置前以供 merge 检查可见） */
+static unsigned int outcome_spatial_mode __read_mostly = 2;
+module_param(outcome_spatial_mode, uint, 0600);
+static unsigned int outcome_merge_diff_bp __read_mostly = 2500;
+module_param(outcome_merge_diff_bp, uint, 0600);
+static unsigned long outcome_split_min_sz __read_mostly = 512 * 1024;
+module_param(outcome_split_min_sz, ulong, 0600);
+static unsigned int outcome_split_max_per_aggr __read_mostly = 8;
+module_param(outcome_split_max_per_aggr, uint, 0600);
+
+/* 检查相邻两 region 的结果反馈状态是否允许合并（M3a） */
+static bool damon_outcome_merge_compatible(struct damon_ctx *c,
+		struct damon_region *l, struct damon_region *r)
+{
+	unsigned int diff_bp = READ_ONCE(outcome_merge_diff_bp);
+	int i;
+
+	if (!c || !READ_ONCE(outcome_spatial_mode))
+		return true;
+
+	for (i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++) {
+		struct damos_outcome_state *sl = &l->outcome[i];
+		struct damos_outcome_state *sr = &r->outcome[i];
+		bool l_bo, r_bo;
+		unsigned int diff;
+
+		if ((sl->flags & DAMOS_OUTCOME_F_SPLIT_HOLD) ||
+				(sr->flags & DAMOS_OUTCOME_F_SPLIT_HOLD))
+			return false;
+		if (!sl->nr_obs || !sr->nr_obs)
+			continue;
+		l_bo = IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF) &&
+			time_before(c->passed_sample_intervals,
+					sl->backoff_until);
+		r_bo = IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF) &&
+			time_before(c->passed_sample_intervals,
+					sr->backoff_until);
+		if (l_bo != r_bo)
+			return false;
+		diff = sl->pass_bp > sr->pass_bp ?
+			sl->pass_bp - sr->pass_bp : sr->pass_bp - sl->pass_bp;
+		if (diff > diff_bp)
+			return false;
+		if ((sl->flags & DAMOS_OUTCOME_F_MIXED) !=
+				(sr->flags & DAMOS_OUTCOME_F_MIXED))
+			return false;
+	}
+	return true;
 }
 #else
 static inline void damon_merge_outcome_state(struct damon_region *l,
 		struct damon_region *r) {}
+static inline bool damon_outcome_merge_compatible(struct damon_ctx *c,
+		struct damon_region *l, struct damon_region *r)
+{
+	return true;
+}
 #endif
 
 struct damon_region *damon_new_region(unsigned long start, unsigned long end)
@@ -2857,6 +2920,19 @@ static unsigned long damos_outcome_apply_sis(struct damon_ctx *c,
 	return max(apply / sample, 1UL);
 }
 
+static unsigned int damos_outcome_ratio_bp(unsigned long num, unsigned long den)
+{
+	u64 clamped = min(num, den);
+
+	if (!den)
+		return 0;
+	if (clamped == den)
+		return 10000;
+	if (clamped <= U64_MAX / 10000ULL)
+		return (unsigned int)div64_u64(clamped * 10000ULL, (u64)den);
+	return (unsigned int)mult_frac(clamped, 10000ULL, (u64)den);
+}
+
 /* 由一次实际 apply 的结果更新 region 对应槽位状态并记录失败类型 */
 static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
 		struct damos *s, unsigned long sz_tried,
@@ -2864,7 +2940,7 @@ static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
 {
 	struct damos_outcome_state *st;
 	unsigned long eff_passed;
-	unsigned int p, a, exp, cap_exp;
+	unsigned int p, a, obs_bp, exp, cap_exp;
 	unsigned int fail_class = DAMOS_OUTCOME_FAIL_NONE;
 	unsigned int low_bp = READ_ONCE(outcome_low_bp);
 	unsigned int streak_thresh = READ_ONCE(outcome_streak_thresh);
@@ -2873,18 +2949,15 @@ static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
 	if (!damos_outcome_owned(c, s) || !sz_tried)
 		return;
 	st = &r->outcome[s->outcome_slot];
+	st->flags &= ~DAMOS_OUTCOME_F_SPLIT_HOLD;
 	if (damos_outcome_is_cold_action(s->action))
 		st->flags |= DAMOS_OUTCOME_F_COLD;
 	else
 		st->flags &= ~DAMOS_OUTCOME_F_COLD;
 
 	eff_passed = max(sz_passed, sz_applied);
-	p = mult_frac(min(eff_passed, sz_tried), 10000UL, sz_tried);
-	a = mult_frac(min(sz_applied, sz_tried), 10000UL, sz_tried);
-
-	st->pass_bp = st->nr_obs ? (st->pass_bp + p) / 2 : p;
-	if (st->nr_obs < U8_MAX)
-		st->nr_obs++;
+	p = damos_outcome_ratio_bp(eff_passed, sz_tried);
+	a = damos_outcome_ratio_bp(sz_applied, sz_tried);
 
 	if (a < low_bp) {
 		if (p < low_bp)
@@ -2893,6 +2966,29 @@ static void damos_outcome_update(struct damon_ctx *c, struct damon_region *r,
 			fail_class = DAMOS_OUTCOME_FAIL_ALLOC;
 		else
 			fail_class = DAMOS_OUTCOME_FAIL_ISOLATE;
+	}
+	/* [FAIL_ISOLATE] 隔离失败页自身不可回收/迁移，M1 权重按实际应用率而非过滤通过率更新。 */
+	obs_bp = (fail_class == DAMOS_OUTCOME_FAIL_ISOLATE) ? a : p;
+
+	st->pass_bp = st->nr_obs ? (st->pass_bp + obs_bp) / 2 : obs_bp;
+	if (st->nr_obs < U8_MAX)
+		st->nr_obs++;
+
+	{
+		unsigned int mix_lo = clamp_t(unsigned int,
+				max(low_bp, DAMOS_OUTCOME_MIX_MIN_BP),
+				1, 4999);
+		unsigned int mix_hi = 10000 - mix_lo;
+		bool cur_mixed = (p >= mix_lo && p <= mix_hi) ||
+				 (a >= mix_lo && a <= mix_hi);
+		bool ema_mixed = st->pass_bp >= mix_lo &&
+				 st->pass_bp <= mix_hi;
+
+		if (fail_class == DAMOS_OUTCOME_FAIL_NONE &&
+				cur_mixed && ema_mixed)
+			st->flags |= DAMOS_OUTCOME_F_MIXED;
+		else
+			st->flags &= ~DAMOS_OUTCOME_F_MIXED;
 	}
 
 	if (!IS_ENABLED(CONFIG_DAMON_OUTCOME_BACKOFF))
@@ -3171,6 +3267,9 @@ static void damos_apply_target(struct damon_ctx *c, struct damon_target *t,
 		if (prev_r->nr_accesses != r->nr_accesses)
 			continue;
 		if (r->ar.end - prev_r->ar.start > max_region_sz)
+			continue;
+		if (damon_nr_regions(t) < c->attrs.max_nr_regions &&
+				!damon_outcome_merge_compatible(c, prev_r, r))
 			continue;
 		/* apply 路径快合并同样保留多槽位反馈历史与退避下界 */
 		damon_merge_outcome_state(prev_r, r);
@@ -3828,17 +3927,18 @@ static unsigned int damon_merge_score(struct damon_region *r, bool last,
  * thres	'->nr_accesses' diff threshold for the merge
  * sz_limit	size upper limit of each region
  */
-static void damon_merge_regions_of(struct damon_target *t, unsigned int thres,
-		unsigned long sz_limit, struct damon_ctx *ctx, bool count_age)
+static void __damon_merge_regions_of(struct damon_ctx *c,
+		struct damon_target *t, unsigned int thres,
+		unsigned long sz_limit, bool count_age, bool respect_outcome)
 {
 	struct damon_region *r, *prev = NULL, *next;
-	bool use_probe_hits = damon_has_probe_weights(ctx);
+	bool use_probe_hits = c && damon_has_probe_weights(c);
 
 	damon_for_each_region_safe(r, next, t) {
 		unsigned int score, last_score, diff;
 
-		score = damon_merge_score(r, false, ctx, use_probe_hits);
-		last_score = damon_merge_score(r, true, ctx, use_probe_hits);
+		score = damon_merge_score(r, false, c, use_probe_hits);
+		last_score = damon_merge_score(r, true, c, use_probe_hits);
 
 		if (count_age) {
 			if (abs_diff(score, last_score) > thres)
@@ -3871,6 +3971,7 @@ static void damon_merge_regions_of(struct damon_target *t, unsigned int thres,
 						st->zero_streak = 0;
 						st->backoff_exp = 0;
 					}
+					st->flags &= ~DAMOS_OUTCOME_F_SPLIT_HOLD;
 				}
 			}
 #endif
@@ -3880,17 +3981,26 @@ static void damon_merge_regions_of(struct damon_target *t, unsigned int thres,
 			goto set_prev_continue;
 		if (prev->ar.end != r->ar.start)
 			goto set_prev_continue;
-		diff = abs_diff(score, damon_merge_score(prev, false, ctx,
+		diff = abs_diff(score, damon_merge_score(prev, false, c,
 					use_probe_hits));
 		if (diff > thres)
 			goto set_prev_continue;
 		if (damon_sz_region(prev) + damon_sz_region(r) > sz_limit)
+			goto set_prev_continue;
+		if (respect_outcome && !damon_outcome_merge_compatible(c, prev, r))
 			goto set_prev_continue;
 		damon_merge_two_regions(t, prev, r);
 		continue;
 set_prev_continue:
 		prev = r;
 	}
+}
+
+static void __maybe_unused damon_merge_regions_of(struct damon_target *t,
+		unsigned int thres, unsigned long sz_limit, struct damon_ctx *ctx,
+		bool count_age)
+{
+	__damon_merge_regions_of(ctx, t, thres, sz_limit, count_age, false);
 }
 
 /*
@@ -3917,17 +4027,23 @@ static void kdamond_merge_regions(struct damon_ctx *c, unsigned int threshold,
 	unsigned int nr_regions;
 	unsigned int max_thres;
 	bool count_age = true;
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+	bool respect_outcome = !!READ_ONCE(outcome_spatial_mode);
+#else
+	bool respect_outcome = false;
+#endif
 
 	max_thres = c->attrs.aggr_interval /
 		(c->attrs.sample_interval ?  c->attrs.sample_interval : 1);
 	while (true) {
 		nr_regions = 0;
 		damon_for_each_target(t, c) {
-			damon_merge_regions_of(t, threshold, sz_limit, c,
-					count_age);
+			__damon_merge_regions_of(c, t, threshold, sz_limit,
+					count_age, respect_outcome);
 			nr_regions += damon_nr_regions(t);
 		}
 		count_age = false;
+		respect_outcome = false;
 		if (nr_regions <= c->attrs.max_nr_regions ||
 				max_thres <= threshold)
 			break;
@@ -4060,6 +4176,101 @@ static void damon_split_some_regions(struct damon_ctx *ctx,
  * split was unnecessarily made, later 'kdamond_merge_regions()' will revert
  * it.
  */
+#ifdef CONFIG_DAMON_OUTCOME_FEEDBACK
+static void damon_mark_outcome_split_hold(struct damon_region *l,
+		struct damon_region *r)
+{
+	int i;
+
+	for (i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++) {
+		if (l->outcome[i].flags & DAMOS_OUTCOME_F_MIXED) {
+			l->outcome[i].flags = (l->outcome[i].flags &
+					~DAMOS_OUTCOME_F_MIXED) |
+				DAMOS_OUTCOME_F_SPLIT_HOLD;
+			r->outcome[i].flags = (r->outcome[i].flags &
+					~DAMOS_OUTCOME_F_MIXED) |
+				DAMOS_OUTCOME_F_SPLIT_HOLD;
+		}
+	}
+}
+
+static int damon_outcome_mixed_slot(struct damon_region *r, u16 *pass_bp)
+{
+	unsigned int mix_lo = clamp_t(unsigned int,
+			max(READ_ONCE(outcome_low_bp),
+				DAMOS_OUTCOME_MIX_MIN_BP),
+			1, 4999);
+	unsigned int mix_hi = 10000 - mix_lo;
+	int i;
+
+	for (i = 0; i < DAMOS_OUTCOME_MAX_SLOTS; i++) {
+		struct damos_outcome_state *st = &r->outcome[i];
+
+		if ((st->flags & DAMOS_OUTCOME_F_MIXED) && st->nr_obs &&
+				st->pass_bp >= mix_lo && st->pass_bp <= mix_hi) {
+			*pass_bp = st->pass_bp;
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* M3b：对反复呈现部分良率的大混合区优先定向二分 */
+static void kdamond_outcome_split_mixed(struct damon_ctx *ctx)
+{
+	struct damon_target *t;
+	struct damon_region *r, *next;
+	unsigned int nr_regions = 0, budget;
+	unsigned long aunit = ctx->addr_unit ? ctx->addr_unit : 1;
+	unsigned long min_split;
+
+	if (READ_ONCE(outcome_spatial_mode) < 2 || !ctx->attrs.max_nr_regions)
+		return;
+
+	damon_for_each_target(t, ctx)
+		nr_regions += damon_nr_regions(t);
+	if (nr_regions >= ctx->attrs.max_nr_regions)
+		return;
+
+	budget = min(ctx->attrs.max_nr_regions - nr_regions,
+			READ_ONCE(outcome_split_max_per_aggr));
+	if (!budget)
+		return;
+
+	min_split = ALIGN_DOWN(READ_ONCE(outcome_split_min_sz) / aunit,
+			ctx->min_region_sz);
+	min_split = max(min_split, ctx->min_region_sz);
+
+	damon_for_each_target(t, ctx) {
+		damon_for_each_region_safe(r, next, t) {
+			unsigned long sz_region = damon_sz_region(r);
+			unsigned long orig_end = r->ar.end;
+			unsigned long sz_sub;
+			u16 pass_bp = 0;
+			int slot;
+
+			if (!budget)
+				return;
+			slot = damon_outcome_mixed_slot(r, &pass_bp);
+			if (slot < 0 || sz_region / 2 < min_split)
+				continue;
+			sz_sub = ALIGN_DOWN(sz_region / 2, ctx->min_region_sz);
+			if (!sz_sub || sz_sub >= sz_region)
+				continue;
+			if (damon_split_region_at(t, r, sz_sub))
+				continue;
+			/* 先成功分裂再标记 SPLIT_HOLD，防止 -ENOMEM 丢失 MIXED 或下轮合并先撤销分裂 */
+			damon_mark_outcome_split_hold(r, damon_next_region(r));
+			trace_damos_outcome_split(r->ar.start, r->ar.end,
+					orig_end, pass_bp, (unsigned int)slot);
+			budget--;
+		}
+	}
+}
+#else
+static inline void kdamond_outcome_split_mixed(struct damon_ctx *ctx) {}
+#endif
+
 static void kdamond_split_regions(struct damon_ctx *ctx)
 {
 	struct damon_target *t;
@@ -4067,6 +4278,8 @@ static void kdamond_split_regions(struct damon_ctx *ctx)
 	unsigned long max_nr_regions = ctx->attrs.max_nr_regions;
 	static unsigned long last_nr_regions;
 	int nr_subregions = 2;
+
+	kdamond_outcome_split_mixed(ctx);
 
 	damon_for_each_target(t, ctx)
 		nr_regions += damon_nr_regions(t);
