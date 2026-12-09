@@ -2016,7 +2016,7 @@ static void damon_test_outcome_age_reset_mode(struct kunit *test)
 		outcome_age_reset_mode = cases[i].mode;
 		r->last_nr_accesses = cases[i].last_nr;
 		r->nr_accesses = cases[i].nr;
-		r->nr_accesses_bp = cases[i].nr * 10000;
+
 		r->age = 5;
 		r->outcome[0].backoff_until = 500;
 		r->outcome[0].backoff_exp = 2;
@@ -2121,7 +2121,7 @@ static void damon_test_outcome_multi_scheme_slots(struct kunit *test)
 	/* 冷转热：重置 HOT，不重置 COLD */
 	r->last_nr_accesses = 0;
 	r->nr_accesses = 12;
-	r->nr_accesses_bp = 120000;
+
 	r->age = 5;
 	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c, r, s_hot));
@@ -2133,7 +2133,7 @@ static void damon_test_outcome_multi_scheme_slots(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r, s_hot));
 	r->last_nr_accesses = 12;
 	r->nr_accesses = 0;
-	r->nr_accesses_bp = 0;
+
 	r->age = 5;
 	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_TRUE(test, damos_outcome_backed_off(c, r, s_hot));
@@ -2332,7 +2332,7 @@ static void damon_test_outcome_paddr_actions(struct kunit *test)
 	outcome_age_reset_mode = 1;
 	r->last_nr_accesses = 0;
 	r->nr_accesses = 10;
-	r->nr_accesses_bp = 100000;
+
 	r->age = 3;
 	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_prio));
@@ -2341,7 +2341,7 @@ static void damon_test_outcome_paddr_actions(struct kunit *test)
 
 	r->last_nr_accesses = 10;
 	r->nr_accesses = 0;
-	r->nr_accesses_bp = 0;
+
 	r->age = 3;
 	damon_merge_regions_of(t, 2, SZ_4M, NULL, true);
 	KUNIT_EXPECT_FALSE(test, damos_outcome_backed_off(c_pa, r, s_po));

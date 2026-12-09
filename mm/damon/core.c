@@ -3905,7 +3905,7 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 			damon_for_each_region(r, t) {
 				unsigned long sz;
 
-				if (!__damos_valid_target(r, s))
+				if (!__damos_valid_target(r, s, c))
 					continue;
 				if (damos_core_filter_out(c, t, r, s))
 					continue;
